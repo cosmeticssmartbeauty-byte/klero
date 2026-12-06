@@ -8,7 +8,7 @@ import httpx
 import stripe
 from fastapi import APIRouter, Header, HTTPException, Request
 from dotenv import load_dotenv
-from gotrue.errors import AuthApiError
+from supabase_auth.errors import AuthApiError
 from pydantic import BaseModel
 from supabase import Client, create_client
 
