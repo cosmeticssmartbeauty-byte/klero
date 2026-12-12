@@ -24,3 +24,13 @@ services:
         sync: false
       - key: STRIPE_ENTERPRISE_PRICE_ID
         sync: false
+      - key: ADMIN_STATS_SECRET
+        sync: false
+      - key: BILLING_RECONCILIATION_ADMIN_SECRET
+        sync: false
+      - key: GEMINI_INPUT_USD_PER_MILLION_TOKENS
+        sync: false
+      - key: GEMINI_OUTPUT_USD_PER_MILLION_TOKENS
+        sync: false
+      - key: USD_TO_PLN_RATE
+        sync: false

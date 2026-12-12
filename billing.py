@@ -1,15 +1,18 @@
 import hmac
+import logging
+import math
 import os
 from datetime import datetime, timezone
 from typing import Any, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import stripe
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from dotenv import load_dotenv
-from supabase_auth.errors import AuthApiError
-from pydantic import BaseModel
+from postgrest.exceptions import APIError
+from supabase_auth.errors import AuthApiError, AuthError, AuthRetryableError
+from pydantic import BaseModel, Field
 from supabase import Client, create_client
 
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), ".env"))
@@ -21,14 +24,41 @@ SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SECRET_KEY") or os.getenv(
 REVENUECAT_SECRET = os.getenv("REVENUECAT_WEBHOOK_SECRET", "")
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "")
 STRIPE_ENTERPRISE_PRICE_ID = os.getenv("STRIPE_ENTERPRISE_PRICE_ID", "")
+ADMIN_STATS_SECRET = os.getenv("ADMIN_STATS_SECRET", "").strip()
+BILLING_RECONCILIATION_ADMIN_SECRET = os.getenv(
+    "BILLING_RECONCILIATION_ADMIN_SECRET", ""
+).strip()
 stripe.api_key = os.getenv("STRIPE_SECRET_KEY", "")
 
 billing_router = APIRouter(prefix="/api/v1", tags=["Auth & Billing"])
 _supabase: Client | None = None
+logger = logging.getLogger(__name__)
+
+STANDARD_PROMO_START = datetime(2026, 12, 11, 23, tzinfo=timezone.utc)
+STANDARD_PROMO_END = datetime(2027, 6, 11, 22, tzinfo=timezone.utc)
+
+REVENUECAT_STANDARD_PRODUCTS = {
+    "klero_std_1m": "std_1m",
+    "klero_std_3m": "std_3m",
+    "klero_std_6m": "std_6m",
+    "klero_std_12m": "std_12m",
+}
+
+
+def standard_promotion_active(now: datetime | None = None) -> bool:
+    current = now if now is not None else datetime.now(timezone.utc)
+    if current.tzinfo is None or current.utcoffset() is None:
+        raise ValueError("Promotion time must include a timezone.")
+    return STANDARD_PROMO_START <= current < STANDARD_PROMO_END
 
 
 class AccountTypeUpdate(BaseModel):
     account_type: Literal["individual", "business"]
+
+
+class DocxReconciliationResolution(BaseModel):
+    operator: str = Field(min_length=2, max_length=80)
+    note: str = Field(min_length=10, max_length=1000)
 
 
 def get_supabase_client() -> Client:
@@ -41,6 +71,56 @@ def get_supabase_client() -> Client:
             )
         _supabase = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
     return _supabase
+
+
+def log_business_event(
+    event_name: str,
+    user_id: str | None = None,
+    revenue_pln: float | None = None,
+    api_cost_pln: float | None = None,
+    meta: dict[str, Any] | None = None,
+    source_key: str | None = None,
+    is_recurring: bool = False,
+) -> bool:
+    """Best-effort event logging; analytics outages do not block product flows."""
+    for field_name, amount in (
+        ("revenue_pln", revenue_pln),
+        ("estimated_api_cost_pln", api_cost_pln),
+    ):
+        if amount is not None and (
+            not math.isfinite(amount) or amount < 0
+        ):
+            raise ValueError(f"{field_name} must be a finite non-negative number.")
+
+    payload = {
+        "source_key": source_key or str(uuid4()),
+        "user_id": user_id,
+        "event_name": event_name,
+        "revenue_pln": revenue_pln,
+        "estimated_api_cost_pln": api_cost_pln,
+        "is_recurring": is_recurring,
+        "metadata": meta or {},
+    }
+
+    try:
+        (
+            get_supabase_client()
+            .table("analytics_events")
+            .upsert(
+                payload,
+                on_conflict="source_key",
+                ignore_duplicates=True,
+            )
+            .execute()
+        )
+    except (APIError, httpx.HTTPError) as exc:
+        logger.warning(
+            "Could not record analytics event %s (%s).",
+            event_name,
+            type(exc).__name__,
+        )
+        return False
+    return True
 
 
 async def get_current_user(authorization: str | None = Header(default=None)) -> Any:
@@ -83,6 +163,121 @@ def check_and_consume_credit(user_id: str) -> bool:
     return result.data is True
 
 
+def consume_quota(user_id: str, action: Literal["analysis", "docx"]) -> dict[str, Any]:
+    """Atomically reserve quota for an analysis or DOCX download."""
+    try:
+        result = (
+            get_supabase_client()
+            .rpc(
+                "consume_quota",
+                {
+                    "p_user_id": user_id,
+                    "p_action": action,
+                },
+            )
+            .execute()
+        )
+    except (APIError, httpx.HTTPError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Nie udało się sprawdzić limitu.",
+        ) from exc
+
+    payload = result.data
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=500,
+            detail="Nieprawidłowa odpowiedź serwera limitów.",
+        )
+
+    if payload.get("allowed") is True:
+        if (
+            payload.get("plan") not in {
+                "free", "standard", "enterprise", "legacy_credit",
+                "legacy_lifetime", "legacy_unlimited",
+            }
+            or not isinstance(payload.get("period"), str)
+            or (
+                payload.get("plan") not in {"enterprise", "legacy_unlimited"}
+                and not isinstance(payload.get("reservation_id"), str)
+            )
+        ):
+            raise HTTPException(
+                status_code=500,
+                detail="Nieprawidłowa odpowiedź serwera limitów.",
+            )
+        return payload
+
+    reason = payload.get("reason")
+    if reason == "profile_not_found":
+        raise HTTPException(status_code=404, detail="Nie znaleziono profilu.")
+    if reason == "invalid_action":
+        raise HTTPException(status_code=400, detail="Nieprawidłowa akcja.")
+    if reason == "docx_integrity_error":
+        logger.error("DOCX credit balance does not match tracked purchases.")
+        raise HTTPException(status_code=503, detail="Saldo DOCX wymaga sprawdzenia.")
+    if reason == "docx_payment_required":
+        raise HTTPException(
+            status_code=402,
+            detail="DOCX_PAYMENT_REQUIRED",
+        )
+    if reason == "quota_exceeded":
+        raise HTTPException(
+            status_code=402,
+            detail=(
+                "DOCX_QUOTA_EXCEEDED"
+                if action == "docx"
+                else "Wykorzystano miesięczny limit."
+            ),
+        )
+
+    raise HTTPException(
+        status_code=500,
+        detail="Nie udało się sprawdzić limitu.",
+    )
+
+
+def release_quota(
+    user_id: str,
+    action: Literal["analysis", "docx"],
+    plan: Literal[
+        "free", "standard", "enterprise", "legacy_credit",
+        "legacy_lifetime", "legacy_unlimited",
+    ],
+    period: str,
+    reservation_id: str | None = None,
+) -> bool:
+    """Release a previously reserved quota after a failed operation."""
+    try:
+        result = (
+            get_supabase_client()
+            .rpc(
+                "release_quota",
+                {
+                    "p_user_id": user_id,
+                    "p_action": action,
+                    "p_plan": plan,
+                    "p_period": period,
+                    "p_reservation_id": reservation_id,
+                },
+            )
+            .execute()
+        )
+    except (HTTPException, APIError, httpx.HTTPError) as exc:
+        logger.error(
+            "Could not release quota reservation for user %s (%s).",
+            user_id,
+            type(exc).__name__,
+        )
+        return False
+
+    payload = result.data
+    if not isinstance(payload, dict) or payload.get("released") is not True:
+        logger.error("Quota release returned an invalid response for user %s.", user_id)
+        return False
+    return True
+
+
 def _apply_billing_event(
     *,
     provider: str,
@@ -95,6 +290,10 @@ def _apply_billing_event(
     is_enterprise: bool | None = None,
     enterprise_expires_at: str | None = None,
     enterprise_trial_used: bool | None = None,
+    analytics_event_name: str | None = None,
+    analytics_revenue_pln: float | None = None,
+    analytics_recurring: bool = False,
+    analytics_metadata: dict[str, Any] | None = None,
 ) -> bool:
     result = (
         get_supabase_client()
@@ -115,7 +314,17 @@ def _apply_billing_event(
         )
         .execute()
     )
-    return result.data is True
+    applied = result.data is True
+    if applied and analytics_event_name is not None:
+        log_business_event(
+            event_name=analytics_event_name,
+            user_id=user_id,
+            revenue_pln=analytics_revenue_pln,
+            meta={"provider": provider, **(analytics_metadata or {})},
+            source_key=f"{provider}:{event_id}",
+            is_recurring=analytics_recurring,
+        )
+    return applied
 
 
 def _required_user_uuid(value: Any) -> str | None:
@@ -131,6 +340,453 @@ def _required_event_id(value: Any) -> str:
     if not isinstance(value, str) or not value.strip():
         raise HTTPException(status_code=400, detail="Brak identyfikatora zdarzenia.")
     return value.strip()
+
+
+def _queue_revenuecat_reconciliation(event: dict[str, Any]) -> bool:
+    event_id = _required_event_id(event.get("id"))
+    event_type = event.get("type")
+    details = {
+        key: event[key]
+        for key in (
+            "app_user_id", "transferred_from", "transferred_to",
+            "product_id", "new_product_id", "environment", "store",
+            "transaction_id", "original_transaction_id", "event_timestamp_ms",
+            "purchased_at_ms", "cancel_reason",
+        )
+        if key in event
+    }
+    try:
+        result = get_supabase_client().rpc(
+            "queue_revenuecat_reconciliation",
+            {"p_event_id": event_id, "p_event_type": event_type, "p_details": details},
+        ).execute()
+    except (APIError, httpx.HTTPError) as exc:
+        logger.error("Could not persist RevenueCat event for reconciliation.")
+        raise HTTPException(
+            status_code=503, detail="Nie udało się zapisać zdarzenia do wyjaśnienia."
+        ) from exc
+    if not isinstance(result.data, str) or result.data not in {
+        "queued", "duplicate", "resolved"
+    }:
+        logger.error("RevenueCat reconciliation event was rejected by the database.")
+        raise HTTPException(
+            status_code=503, detail="Nie udało się zapisać zdarzenia do wyjaśnienia."
+        )
+    return result.data == "resolved"
+
+
+def _queue_stripe_enterprise_reconciliation(event: dict[str, Any]) -> bool:
+    event_type = event["type"]
+    item = event["data"]["object"]
+    metadata = item.get("metadata") or {}
+    subscription = (
+        item.get("subscription")
+        if event_type == "checkout.session.completed"
+        else item.get("id")
+    )
+    customer = item.get("customer")
+    details = {
+        "subscription_id": subscription if isinstance(subscription, str) else None,
+        "customer_id": customer if isinstance(customer, str) else None,
+        "user_id": metadata.get("user_id"),
+        "client_reference_id": item.get("client_reference_id"),
+        "trial_applied": metadata.get("trial_applied"),
+        "subscription_status": item.get("status"),
+        "current_period_end": item.get("current_period_end"),
+        "event_created": event.get("created"),
+        "livemode": event.get("livemode"),
+    }
+    try:
+        result = get_supabase_client().rpc(
+            "queue_stripe_enterprise_reconciliation",
+            {
+                "p_event_id": _required_event_id(event.get("id")),
+                "p_event_type": event_type,
+                "p_details": details,
+            },
+        ).execute()
+    except (APIError, httpx.HTTPError) as exc:
+        logger.error("Could not persist Stripe Enterprise event for reconciliation.")
+        raise HTTPException(
+            status_code=503, detail="Nie udało się zapisać zdarzenia Stripe."
+        ) from exc
+    if not isinstance(result.data, str) or result.data not in {
+        "queued", "duplicate", "resolved"
+    }:
+        logger.error("Stripe Enterprise reconciliation event was rejected.")
+        raise HTTPException(
+            status_code=503, detail="Nie udało się zapisać zdarzenia Stripe."
+        )
+    return result.data == "resolved"
+
+
+def _stripe_subscription_period_end(subscription: dict[str, Any]) -> float | None:
+    candidates = [subscription.get("current_period_end")]
+    items = subscription.get("items") or {}
+    candidates.extend(
+        item.get("current_period_end")
+        for item in items.get("data", [])
+        if isinstance(item, dict)
+    )
+    timestamps = [
+        float(value)
+        for value in candidates
+        if isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    ]
+    return max(timestamps) if timestamps else None
+
+
+def _sync_stripe_enterprise_subscription(event: dict[str, Any]) -> bool:
+    event_type = event.get("type")
+    item = event.get("data", {}).get("object", {})
+    metadata = item.get("metadata") or {}
+    if metadata.get("plan_type") != "enterprise":
+        return False
+
+    subscription_id = (
+        item.get("subscription")
+        if event_type == "checkout.session.completed"
+        else item.get("id")
+    )
+    if not isinstance(subscription_id, str) or not subscription_id:
+        if _queue_stripe_enterprise_reconciliation(event):
+            return True
+        raise HTTPException(status_code=503, detail="Zdarzenie Stripe wymaga wyjaśnienia.")
+
+    try:
+        retrieved = stripe.Subscription.retrieve(subscription_id)
+    except stripe.error.StripeError as exc:
+        logger.error("Could not retrieve the current Stripe Enterprise subscription.")
+        raise HTTPException(
+            status_code=503,
+            detail="Nie udało się pobrać stanu subskrypcji Stripe.",
+        ) from exc
+
+    subscription = (
+        retrieved.to_dict_recursive()
+        if hasattr(retrieved, "to_dict_recursive")
+        else dict(retrieved)
+    )
+    subscription_metadata = subscription.get("metadata") or {}
+    if subscription_metadata.get("plan_type") != "enterprise":
+        if _queue_stripe_enterprise_reconciliation(event):
+            return True
+        raise HTTPException(status_code=503, detail="Zdarzenie Stripe wymaga wyjaśnienia.")
+
+    user_id = _required_user_uuid(
+        subscription_metadata.get("user_id")
+        or (item.get("client_reference_id") if event_type == "checkout.session.completed" else None)
+    )
+    status = subscription.get("status")
+    period_end = _stripe_subscription_period_end(subscription)
+    if not user_id or (
+        status in {"active", "trialing", "canceled"} and period_end is None
+    ):
+        if _queue_stripe_enterprise_reconciliation(event):
+            return True
+        raise HTTPException(status_code=503, detail="Zdarzenie Stripe wymaga wyjaśnienia.")
+
+    if status in {"past_due", "unpaid", "incomplete"}:
+        return True
+
+    trial_applied = str(subscription_metadata.get("trial_applied", "")).lower() == "true"
+    if status in {"active", "trialing", "canceled"}:
+        try:
+            expiration = datetime.fromtimestamp(
+                period_end,
+                tz=timezone.utc,
+            ).isoformat()
+        except (OverflowError, OSError, ValueError) as exc:
+            if _queue_stripe_enterprise_reconciliation(event):
+                return True
+            raise HTTPException(
+                status_code=503,
+                detail="Zdarzenie Stripe wymaga wyjaśnienia.",
+            ) from exc
+        is_active = (
+            status != "canceled"
+            or period_end > datetime.now(timezone.utc).timestamp()
+        )
+        _apply_billing_event(
+            provider="stripe",
+            event_id=_required_event_id(event.get("id")),
+            user_id=user_id,
+            is_enterprise=is_active,
+            enterprise_expires_at=expiration,
+            enterprise_trial_used=True if trial_applied else None,
+        )
+        return True
+
+    if status == "incomplete_expired":
+        _apply_billing_event(
+            provider="stripe",
+            event_id=_required_event_id(event.get("id")),
+            user_id=user_id,
+            is_enterprise=False,
+            enterprise_expires_at=None,
+        )
+        return True
+
+    if _queue_stripe_enterprise_reconciliation(event):
+        return True
+    raise HTTPException(status_code=503, detail="Zdarzenie Stripe wymaga wyjaśnienia.")
+
+
+def _reconcile_revenuecat_docx_refund(event: dict[str, Any]) -> bool:
+    if os.getenv("REVENUECAT_DOCX_PURCHASE_ENABLED", "").lower() != "true":
+        return False
+    event_type = event.get("type")
+    if event_type == "CANCELLATION":
+        if event.get("cancel_reason") != "CUSTOMER_SUPPORT":
+            return False
+        rpc_name = "refund_unused_revenuecat_docx"
+    elif event_type == "REFUND_REVERSED":
+        rpc_name = "restore_reversed_revenuecat_docx"
+    else:
+        return False
+    expected_environment = os.getenv("REVENUECAT_DOCX_ENVIRONMENT", "").strip().upper()
+    if (
+        expected_environment not in {"SANDBOX", "PRODUCTION"}
+        or event.get("environment") != expected_environment
+        or event.get("store") not in ("APP_STORE", "PLAY_STORE", "TEST_STORE")
+        or (event.get("store") == "TEST_STORE" and expected_environment != "SANDBOX")
+    ):
+        return False
+    user_id = _required_user_uuid(event.get("app_user_id"))
+    if user_id is None:
+        return False
+    try:
+        result = get_supabase_client().rpc(
+            rpc_name,
+            {"p_event_id": _required_event_id(event.get("id")), "p_user_id": user_id},
+        ).execute()
+    except (APIError, httpx.HTTPError) as exc:
+        logger.error("Could not reconcile RevenueCat DOCX refund.")
+        raise HTTPException(
+            status_code=503, detail="Nie udało się rozliczyć zwrotu DOCX."
+        ) from exc
+    if result.data == "manual":
+        return False
+    if result.data in ("applied", "resolved"):
+        return True
+    logger.error("RevenueCat DOCX refund was rejected by the database.")
+    raise HTTPException(status_code=503, detail="Nie udało się rozliczyć zwrotu DOCX.")
+
+
+def _record_revenuecat_docx_purchase(event: dict[str, Any]) -> str:
+    if os.getenv("REVENUECAT_DOCX_PURCHASE_ENABLED", "").lower() != "true":
+        raise HTTPException(status_code=503, detail="Zakup DOCX jest wyłączony.")
+    if event.get("type") != "NON_RENEWING_PURCHASE":
+        logger.error("RevenueCat DOCX event requires manual reconciliation.")
+        raise HTTPException(
+            status_code=503,
+            detail="Zdarzenie DOCX wymaga uzgodnienia rozliczenia.",
+        )
+    expected_environment = os.getenv("REVENUECAT_DOCX_ENVIRONMENT", "").strip().upper()
+    if expected_environment not in {"PRODUCTION", "SANDBOX"}:
+        raise HTTPException(status_code=503, detail="Brak konfiguracji środowiska DOCX.")
+    environment = event.get("environment")
+    store = event.get("store")
+    if environment != expected_environment:
+        raise HTTPException(status_code=503, detail="Nieprawidłowe środowisko zakupu DOCX.")
+    if store not in ("APP_STORE", "PLAY_STORE", "TEST_STORE") or (
+        store == "TEST_STORE" and environment != "SANDBOX"
+    ):
+        raise HTTPException(status_code=400, detail="Nieprawidłowy sklep zakupu DOCX.")
+    user_id = _required_user_uuid(event.get("app_user_id"))
+    if user_id is None:
+        raise HTTPException(status_code=503, detail="Nie znaleziono konta zakupu DOCX.")
+    transaction_id = event.get("transaction_id")
+    if not isinstance(transaction_id, str) or not transaction_id.strip():
+        raise HTTPException(status_code=400, detail="Brak identyfikatora transakcji DOCX.")
+    event_id = _required_event_id(event.get("id"))
+    try:
+        result = get_supabase_client().rpc(
+            "record_revenuecat_docx_purchase",
+            {
+                "p_user_id": user_id,
+                "p_environment": environment,
+                "p_store": store,
+                "p_transaction_id": transaction_id.strip(),
+                "p_event_id": event_id,
+            },
+        ).execute()
+    except (APIError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=503, detail="Nie udało się zapisać zakupu DOCX.") from exc
+    if not isinstance(result.data, str) or result.data not in {"applied", "duplicate"}:
+        logger.error("RevenueCat DOCX purchase was rejected by the database.")
+        raise HTTPException(status_code=503, detail="Nie udało się zapisać zakupu DOCX.")
+    return result.data
+
+
+def _revenuecat_product_base(product: Any) -> str:
+    return product.lower().split(":", 1)[0] if isinstance(product, str) else ""
+
+
+def _revenuecat_snapshot_datetime(value: Any) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("Invalid RevenueCat date")
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("RevenueCat date has no timezone")
+    return parsed.astimezone(timezone.utc)
+
+
+def _standard_from_revenuecat_snapshot(
+    payload: Any, environment: Literal["PRODUCTION", "SANDBOX"]
+) -> tuple[int, str, str | None]:
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid RevenueCat response")
+    snapshot_ms = payload.get("request_date_ms")
+    subscriber = payload.get("subscriber")
+    if (
+        isinstance(snapshot_ms, bool)
+        or not isinstance(snapshot_ms, int)
+        or snapshot_ms <= 0
+        or not isinstance(subscriber, dict)
+        or not isinstance(subscriber.get("subscriptions"), dict)
+    ):
+        raise ValueError("Invalid RevenueCat customer snapshot")
+    try:
+        snapshot_at = datetime.fromtimestamp(snapshot_ms / 1000, tz=timezone.utc)
+    except (ValueError, OverflowError, OSError) as exc:
+        raise ValueError("Invalid RevenueCat snapshot date") from exc
+
+    active: list[tuple[datetime, str]] = []
+    for product, subscription in subscriber["subscriptions"].items():
+        plan = REVENUECAT_STANDARD_PRODUCTS.get(_revenuecat_product_base(product))
+        if plan is None:
+            continue
+        if (
+            not isinstance(subscription, dict)
+            or not isinstance(subscription.get("is_sandbox"), bool)
+            or "refunded_at" not in subscription
+        ):
+            raise ValueError("Invalid RevenueCat subscription")
+        if subscription["is_sandbox"] != (environment == "SANDBOX"):
+            raise ValueError("Mixed RevenueCat environments")
+        if subscription["refunded_at"] is not None:
+            _revenuecat_snapshot_datetime(subscription["refunded_at"])
+            continue
+        expires = _revenuecat_snapshot_datetime(subscription.get("expires_date"))
+        grace_end = subscription.get("grace_period_expires_date")
+        if grace_end is not None:
+            expires = max(expires, _revenuecat_snapshot_datetime(grace_end))
+        if expires > snapshot_at:
+            active.append((expires, plan))
+
+    if not active:
+        return snapshot_ms, "free", None
+    expires, plan = max(active)
+    return snapshot_ms, plan, expires.isoformat()
+
+
+async def _sync_revenuecat_standard(user_id: str, event_timestamp_ms: int) -> None:
+    secret = os.getenv("REVENUECAT_API_SECRET", "").strip()
+    environment = os.getenv("REVENUECAT_STANDARD_ENVIRONMENT", "").strip().upper()
+    if not secret or environment not in ("PRODUCTION", "SANDBOX"):
+        raise HTTPException(
+            status_code=503,
+            detail="Synchronizacja RevenueCat nie jest skonfigurowana.",
+        )
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(
+                f"https://api.revenuecat.com/v1/subscribers/{user_id}",
+                headers={"Authorization": f"Bearer {secret}"},
+            )
+            response.raise_for_status()
+            payload = response.json()
+        snapshot_ms, plan, expires = _standard_from_revenuecat_snapshot(
+            payload, environment
+        )
+        if snapshot_ms < event_timestamp_ms:
+            raise ValueError("RevenueCat snapshot precedes the event")
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.error(
+            "Could not retrieve or validate RevenueCat customer state (%s).",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Nie udało się zsynchronizować subskrypcji.",
+        ) from exc
+
+    try:
+        result = get_supabase_client().rpc(
+            "sync_revenuecat_standard",
+            {
+                "p_user_id": user_id,
+                "p_snapshot_ms": snapshot_ms,
+                "p_plan": plan,
+                "p_expires_at": expires,
+            },
+        ).execute()
+    except (APIError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=503, detail="Nie udało się zapisać subskrypcji.") from exc
+    if not isinstance(result.data, str) or result.data not in {
+        "updated", "duplicate", "stale",
+    }:
+        logger.error("RevenueCat standard synchronization was rejected.")
+        raise HTTPException(status_code=503, detail="Nie udało się zapisać subskrypcji.")
+
+
+def _revenuecat_amount_pln(event: dict[str, Any]) -> float | None:
+    amount = event.get("price_in_purchased_currency")
+    currency = event.get("currency")
+    if (
+        currency != "PLN"
+        or isinstance(amount, bool)
+        or not isinstance(amount, (int, float))
+        or not math.isfinite(amount)
+        or amount < 0
+    ):
+        return None
+    return float(amount)
+
+
+def _revenuecat_analytics_fields(
+    event: dict[str, Any],
+    *,
+    recurring: bool,
+) -> dict[str, Any]:
+    amount = event.get("price_in_purchased_currency")
+    metadata = {
+        "product_id": event.get("product_id")
+        if isinstance(event.get("product_id"), str)
+        else None,
+        "currency": event.get("currency")
+        if isinstance(event.get("currency"), str)
+        else None,
+        "price_in_purchased_currency": amount
+        if isinstance(amount, (int, float))
+        and not isinstance(amount, bool)
+        and math.isfinite(amount)
+        else None,
+        "period_type": event.get("period_type")
+        if isinstance(event.get("period_type"), str)
+        else None,
+    }
+    return {
+        "analytics_event_name": "purchase_completed",
+        "analytics_revenue_pln": _revenuecat_amount_pln(event),
+        "analytics_recurring": recurring,
+        "analytics_metadata": metadata,
+    }
+
+
+def _stripe_amount_pln(amount_minor: Any, currency: Any) -> float | None:
+    if (
+        not isinstance(currency, str)
+        or currency.lower() != "pln"
+        or isinstance(amount_minor, bool)
+        or not isinstance(amount_minor, int)
+        or amount_minor < 0
+    ):
+        return None
+    return amount_minor / 100
 
 
 def _parse_revenuecat_expiration(expiration_ms: Any) -> datetime | None:
@@ -186,6 +842,208 @@ async def get_user_quota(authorization: str | None = Header(default=None)):
     if not result.data:
         raise HTTPException(status_code=404, detail="Nie znaleziono profilu użytkownika.")
     return result.data
+
+
+@billing_router.get("/admin/kpis")
+async def get_investor_kpis(
+    x_admin_key: str | None = Header(default=None, alias="x-admin-key"),
+):
+    """Return aggregate business metrics to an administrator."""
+    if not ADMIN_STATS_SECRET:
+        raise HTTPException(
+            status_code=503,
+            detail="Raport KPI nie jest skonfigurowany.",
+        )
+    if not x_admin_key or not hmac.compare_digest(
+        x_admin_key.encode("utf-8"),
+        ADMIN_STATS_SECRET.encode("utf-8"),
+    ):
+        raise HTTPException(status_code=401, detail="Brak dostępu do statystyk.")
+
+    try:
+        result = (
+            get_supabase_client()
+            .table("investor_kpi_dashboard")
+            .select(
+                "registered_users_total,active_users,analysis_count_total,"
+                "active_users_30d,conversion_rate_percent,revenue_pln_total,"
+                "mrr_pln,estimated_api_cost_pln,"
+                "analyses_without_cost_count,purchases_without_pln_count"
+            )
+            .single()
+            .execute()
+        )
+    except (APIError, httpx.HTTPError) as exc:
+        logger.warning(
+            "Could not load investor KPI dashboard (%s).",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Nie udało się pobrać raportu KPI.",
+        ) from exc
+
+    if not result.data:
+        raise HTTPException(
+            status_code=503,
+            detail="Raport KPI nie zwrócił danych.",
+        )
+    return result.data
+
+
+def _require_billing_admin_key(key: str | None) -> None:
+    if not BILLING_RECONCILIATION_ADMIN_SECRET:
+        raise HTTPException(status_code=503, detail="Przegląd rozliczeń nie jest skonfigurowany.")
+    if not key or not hmac.compare_digest(
+        key.encode("utf-8"), BILLING_RECONCILIATION_ADMIN_SECRET.encode("utf-8")
+    ):
+        raise HTTPException(status_code=401, detail="Brak dostępu do rozliczeń.")
+
+
+@billing_router.get("/admin/reconciliation/docx-refunds")
+async def list_pending_docx_refunds(
+    response: Response,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    x_billing_admin_key: str | None = Header(default=None, alias="x-billing-admin-key"),
+):
+    """List unresolved DOCX cancellations and reversals for billing administrators."""
+    response.headers["Cache-Control"] = "no-store"
+    _require_billing_admin_key(x_billing_admin_key)
+
+    try:
+        result = (
+            get_supabase_client()
+            .table("revenuecat_reconciliation_queue")
+            .select("event_id,event_type,created_at,details")
+            .is_("resolved_at", "null")
+            .in_("event_type", ["CANCELLATION", "REFUND_REVERSED"])
+            .order("created_at")
+            .order("event_id")
+            .range(offset, offset + limit)
+            .execute()
+        )
+    except (APIError, httpx.HTTPError) as exc:
+        logger.error("Could not load DOCX refunds awaiting reconciliation.")
+        raise HTTPException(
+            status_code=503, detail="Nie udało się pobrać nierozliczonych zwrotów."
+        ) from exc
+    if not isinstance(result.data, list):
+        raise HTTPException(
+            status_code=503, detail="Nieprawidłowa odpowiedź listy zwrotów."
+        )
+    return {
+        "items": result.data[:limit],
+        "offset": offset,
+        "limit": limit,
+        "has_more": len(result.data) > limit,
+    }
+
+
+@billing_router.get("/admin/reconciliation/stripe-enterprise")
+async def list_pending_stripe_enterprise(
+    response: Response,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    x_billing_admin_key: str | None = Header(default=None, alias="x-billing-admin-key"),
+):
+    """List unresolved Stripe Enterprise events for billing administrators."""
+    response.headers["Cache-Control"] = "no-store"
+    _require_billing_admin_key(x_billing_admin_key)
+
+    try:
+        result = (
+            get_supabase_client()
+            .table("stripe_enterprise_reconciliation_queue")
+            .select("event_id,event_type,created_at,details")
+            .is_("resolved_at", "null")
+            .order("created_at")
+            .order("event_id")
+            .range(offset, offset + limit)
+            .execute()
+        )
+    except (APIError, httpx.HTTPError) as exc:
+        logger.error("Could not load Stripe Enterprise events awaiting reconciliation.")
+        raise HTTPException(
+            status_code=503, detail="Nie udało się pobrać zdarzeń Stripe."
+        ) from exc
+    if not isinstance(result.data, list):
+        raise HTTPException(
+            status_code=503, detail="Nieprawidłowa odpowiedź listy zdarzeń Stripe."
+        )
+    return {
+        "items": result.data[:limit],
+        "offset": offset,
+        "limit": limit,
+        "has_more": len(result.data) > limit,
+    }
+
+
+@billing_router.post("/admin/reconciliation/docx-refunds/{event_id}/resolve")
+async def resolve_docx_reconciliation_without_balance_change(
+    event_id: str,
+    payload: DocxReconciliationResolution,
+    response: Response,
+    x_billing_admin_key: str | None = Header(default=None, alias="x-billing-admin-key"),
+):
+    """Close a reviewed DOCX case without changing the user's credit balance."""
+    response.headers["Cache-Control"] = "no-store"
+    _require_billing_admin_key(x_billing_admin_key)
+
+    operator = payload.operator.strip()
+    note = payload.note.strip()
+    if len(operator) < 2 or len(note) < 10:
+        raise HTTPException(status_code=422, detail="Podaj operatora i uzasadnienie zamknięcia.")
+
+    try:
+        result = get_supabase_client().rpc(
+            "resolve_docx_reconciliation_without_balance_change",
+            {
+                "p_event_id": event_id,
+                "p_operator": operator,
+                "p_note": note,
+            },
+        ).execute()
+    except (APIError, httpx.HTTPError) as exc:
+        logger.error("Could not manually resolve DOCX reconciliation event.")
+        raise HTTPException(
+            status_code=503, detail="Nie udało się zamknąć sprawy rozliczeniowej."
+        ) from exc
+
+    if result.data == "resolved":
+        return {"status": "resolved", "balance_changed": False}
+    if result.data == "already_resolved":
+        raise HTTPException(status_code=409, detail="Ta sprawa została już rozliczona.")
+    if result.data == "not_found":
+        raise HTTPException(status_code=404, detail="Nie znaleziono sprawy DOCX.")
+    if result.data == "invalid":
+        raise HTTPException(status_code=400, detail="Nieprawidłowa sprawa DOCX.")
+    logger.error("Manual DOCX reconciliation was rejected by the database.")
+    raise HTTPException(status_code=503, detail="Nie udało się zamknąć sprawy rozliczeniowej.")
+
+
+@billing_router.delete("/me/account")
+async def delete_user_account(authorization: str | None = Header(default=None)):
+    """Permanently delete the authenticated user's Supabase Auth account."""
+    user = await get_current_user(authorization)
+    try:
+        get_supabase_client().auth.admin.delete_user(user.id)
+    except AuthRetryableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Nie udało się połączyć z usługą autoryzacji.",
+        ) from exc
+    except AuthError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Nie udało się usunąć konta.",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Nie udało się połączyć z usługą autoryzacji.",
+        ) from exc
+    return {"status": "deleted"}
 
 
 @billing_router.patch("/me/account-type")
@@ -332,6 +1190,9 @@ async def get_promo_status(authorization: str | None = Header(default=None)):
     if not result.data:
         return {
             "promo_active": False,
+            "standard_promo_active": standard_promotion_active(),
+            "standard_promo_starts_at": STANDARD_PROMO_START.isoformat(),
+            "standard_promo_ends_at": STANDARD_PROMO_END.isoformat(),
             "account_type": account_type,
             "lifetime_monthly_cap": fallback_cap,
             "enterprise_trial_days": 7,
@@ -340,6 +1201,9 @@ async def get_promo_status(authorization: str | None = Header(default=None)):
 
     return {
         **result.data,
+        "standard_promo_active": standard_promotion_active(),
+        "standard_promo_starts_at": STANDARD_PROMO_START.isoformat(),
+        "standard_promo_ends_at": STANDARD_PROMO_END.isoformat(),
         "account_type": account_type,
         "lifetime_monthly_cap": result.data.get(cap_column, fallback_cap),
         "enterprise_trial_days": result.data.get("enterprise_trial_days", 7),
@@ -353,6 +1217,11 @@ async def create_enterprise_stripe_checkout(
 ):
     """Create a Stripe subscription checkout for an eligible business user."""
     user = await get_current_user(authorization)
+    if os.getenv("STRIPE_ENTERPRISE_CHECKOUT_ENABLED", "").lower() != "true":
+        raise HTTPException(
+            status_code=503,
+            detail="Nowe zakupy Stripe Enterprise są tymczasowo wyłączone.",
+        )
     if not os.getenv("STRIPE_SECRET_KEY") or not STRIPE_ENTERPRISE_PRICE_ID:
         raise HTTPException(
             status_code=503,
@@ -493,15 +1362,61 @@ async def revenuecat_webhook(
     if not isinstance(event, dict):
         raise HTTPException(status_code=400, detail="Nieprawidłowe zdarzenie RevenueCat.")
 
+    product_id = event.get("product_id", "")
+    product_id_lower = product_id.lower() if isinstance(product_id, str) else ""
+    product_base = _revenuecat_product_base(product_id)
+    new_product_base = _revenuecat_product_base(event.get("new_product_id"))
+    sync_enabled = os.getenv("REVENUECAT_STANDARD_SYNC_ENABLED", "").lower() == "true"
+    if event.get("type") == "TRANSFER" or (
+        product_base == "klero_docx_single_2pln"
+        and event.get("type") in ("CANCELLATION", "REFUND_REVERSED")
+    ):
+        if _queue_revenuecat_reconciliation(event):
+            return {"status": "ok"}
+        if (
+            product_base == "klero_docx_single_2pln"
+            and _reconcile_revenuecat_docx_refund(event)
+        ):
+            return {"status": "ok"}
+        logger.error("RevenueCat event needs manual reconciliation.")
+        raise HTTPException(status_code=503, detail="Zdarzenie wymaga uzgodnienia rozliczenia.")
+    if product_base == "klero_docx_single_2pln":
+        _record_revenuecat_docx_purchase(event)
+        return {"status": "ok"}
+    if (
+        product_base in REVENUECAT_STANDARD_PRODUCTS
+        or new_product_base in REVENUECAT_STANDARD_PRODUCTS
+    ):
+        if not sync_enabled:
+            raise HTTPException(status_code=503, detail="Synchronizacja Standard jest wyłączona.")
+        _required_event_id(event.get("id"))
+        expected_environment = os.getenv("REVENUECAT_STANDARD_ENVIRONMENT", "").strip().upper()
+        if expected_environment not in {"PRODUCTION", "SANDBOX"}:
+            raise HTTPException(status_code=503, detail="Brak konfiguracji środowiska RevenueCat.")
+        if event.get("environment") not in ("PRODUCTION", "SANDBOX"):
+            raise HTTPException(status_code=400, detail="Nieprawidłowe środowisko RevenueCat.")
+        if event["environment"] != expected_environment:
+            logger.warning("Ignoring RevenueCat event from a different environment.")
+            return {"status": "ignored"}
+        timestamp = event.get("event_timestamp_ms")
+        if (
+            isinstance(timestamp, bool)
+            or not isinstance(timestamp, int)
+            or timestamp <= 0
+        ):
+            raise HTTPException(status_code=400, detail="Nieprawidłowy czas zdarzenia RevenueCat.")
+        user_id = _required_user_uuid(event.get("app_user_id"))
+        if user_id is None:
+            raise HTTPException(status_code=503, detail="Nie znaleziono konta RevenueCat.")
+        await _sync_revenuecat_standard(user_id, timestamp)
+        return {"status": "ok"}
+
     app_user_id = _required_user_uuid(event.get("app_user_id"))
     if app_user_id is None:
         return {"status": "ignored"}
 
     event_id = _required_event_id(event.get("id"))
     event_type = event.get("type")
-    product_id = event.get("product_id", "")
-    product_id_lower = product_id.lower() if isinstance(product_id, str) else ""
-
     if event_type in {"NON_RENEWING_PURCHASE", "INITIAL_PURCHASE"} and (
         "lifetime" in product_id_lower
     ):
@@ -511,6 +1426,7 @@ async def revenuecat_webhook(
             user_id=app_user_id,
             is_pro=True,
             is_lifetime=True,
+            **_revenuecat_analytics_fields(event, recurring=False),
         )
     elif event_type in {"NON_RENEWING_PURCHASE", "INITIAL_PURCHASE"} and (
         "single" in product_id_lower
@@ -520,6 +1436,7 @@ async def revenuecat_webhook(
             event_id=event_id,
             user_id=app_user_id,
             paid_credits=1,
+            **_revenuecat_analytics_fields(event, recurring=False),
         )
     elif event_type in {"INITIAL_PURCHASE", "RENEWAL", "UNCANCELLATION"} and (
         "enterprise" in product_id_lower
@@ -542,6 +1459,7 @@ async def revenuecat_webhook(
             is_enterprise=enterprise_expires_at > datetime.now(timezone.utc),
             enterprise_expires_at=enterprise_expires_at.isoformat(),
             enterprise_trial_used=True if is_trial else None,
+            **_revenuecat_analytics_fields(event, recurring=True),
         )
     elif event_type in {"INITIAL_PURCHASE", "RENEWAL", "UNCANCELLATION"}:
         if "pro" in product_id_lower:
@@ -565,6 +1483,10 @@ async def revenuecat_webhook(
                 user_id=app_user_id,
                 is_pro=True,
                 pro_expires_at=expires_at,
+                **_revenuecat_analytics_fields(
+                    event,
+                    recurring=True,
+                ),
             )
     elif event_type == "NON_RENEWING_PURCHASE" and "pack5" in product_id_lower:
         _apply_billing_event(
@@ -572,6 +1494,7 @@ async def revenuecat_webhook(
             event_id=event_id,
             user_id=app_user_id,
             paid_credits=5,
+            **_revenuecat_analytics_fields(event, recurring=False),
         )
     elif event_type == "EXPIRATION":
         if "enterprise" in product_id_lower:
@@ -628,30 +1551,38 @@ async def stripe_webhook(
             detail="Nieprawidłowy podpis webhooka Stripe.",
         ) from exc
 
+    if event["type"] in {
+        "checkout.session.completed",
+        "customer.subscription.created",
+        "customer.subscription.updated",
+        "customer.subscription.deleted",
+    } and _sync_stripe_enterprise_subscription(event):
+        return {"status": "ok"}
+
     if event["type"] == "checkout.session.completed":
         session = event["data"]["object"]
+        metadata = session.get("metadata") or {}
+        plan_type = metadata.get("plan_type", "single")
         user_id = _required_user_uuid(session.get("client_reference_id"))
         if user_id:
-            metadata = session.get("metadata") or {}
-            plan_type = metadata.get("plan_type", "single")
             stripe_event_id = _required_event_id(event.get("id"))
 
-            if plan_type == "enterprise":
-                trial_applied = metadata.get("trial_applied") == "true"
-                _apply_billing_event(
-                    provider="stripe",
-                    event_id=stripe_event_id,
-                    user_id=user_id,
-                    is_enterprise=True,
-                    enterprise_trial_used=True if trial_applied else None,
-                )
-            elif plan_type == "lifetime":
+            if plan_type == "lifetime":
                 _apply_billing_event(
                     provider="stripe",
                     event_id=stripe_event_id,
                     user_id=user_id,
                     is_pro=True,
                     is_lifetime=True,
+                    analytics_event_name="purchase_completed",
+                    analytics_revenue_pln=_stripe_amount_pln(
+                        session.get("amount_total"),
+                        session.get("currency"),
+                    ),
+                    analytics_metadata={
+                        "product_type": "lifetime",
+                        "currency": session.get("currency"),
+                    },
                 )
             elif plan_type == "single":
                 _apply_billing_event(
@@ -659,18 +1590,42 @@ async def stripe_webhook(
                     event_id=stripe_event_id,
                     user_id=user_id,
                     paid_credits=1,
+                    analytics_event_name="purchase_completed",
+                    analytics_revenue_pln=_stripe_amount_pln(
+                        session.get("amount_total"),
+                        session.get("currency"),
+                    ),
+                    analytics_metadata={
+                        "product_type": "single",
+                        "currency": session.get("currency"),
+                    },
                 )
-    elif event["type"] == "customer.subscription.deleted":
-        subscription = event["data"]["object"]
-        metadata = subscription.get("metadata") or {}
+    elif event["type"] == "invoice.paid":
+        invoice = event["data"]["object"]
+        parent = invoice.get("parent") or {}
+        subscription_details = parent.get("subscription_details") or {}
+        metadata = (
+            subscription_details.get("metadata")
+            or invoice.get("metadata")
+            or {}
+        )
         if metadata.get("plan_type") == "enterprise":
             user_id = _required_user_uuid(metadata.get("user_id"))
             if user_id:
-                _apply_billing_event(
-                    provider="stripe",
-                    event_id=_required_event_id(event.get("id")),
+                log_business_event(
+                    event_name="purchase_completed",
                     user_id=user_id,
-                    is_enterprise=False,
+                    revenue_pln=_stripe_amount_pln(
+                        invoice.get("amount_paid"),
+                        invoice.get("currency"),
+                    ),
+                    meta={
+                        "provider": "stripe",
+                        "product_type": "enterprise",
+                        "currency": invoice.get("currency"),
+                        "billing_reason": invoice.get("billing_reason"),
+                    },
+                    source_key=f"stripe:{_required_event_id(event.get('id'))}",
+                    is_recurring=True,
                 )
-
     return {"status": "ok"}

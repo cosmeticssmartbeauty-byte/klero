@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+klero-staging.env
+.venv/
+venv/
+__pycache__/
+*.py[cod]

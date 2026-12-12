@@ -1,7 +1,10 @@
 import os
 import re
 import io
+import logging
+import math
 from typing import List, Literal
+from uuid import uuid4
 from fastapi import Depends, FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -12,7 +15,15 @@ from docx import Document
 from docx.shared import Pt, Cm
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 
-from billing import billing_router, check_and_consume_credit, get_current_user
+from billing import (
+    billing_router,
+    consume_quota,
+    get_current_user,
+    log_business_event,
+    release_quota,
+    standard_promotion_active,
+)
+from learning_engine import fetch_best_patterns, learning_router
 
 # Load the .env file relative to the location of main.py
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), ".env"))
@@ -25,9 +36,46 @@ def get_genai_client():
     return genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
 client = None
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Klero Core API", version="1.1.0")
 app.include_router(billing_router)
+app.include_router(learning_router)
+
+
+def _release_quota_after_failure(
+    *,
+    user_id: str,
+    action: Literal["analysis", "docx"],
+    reservation: dict,
+) -> None:
+    plan = reservation.get("plan")
+    period = reservation.get("period")
+    if (
+        plan not in {
+            "free", "standard", "enterprise", "legacy_credit",
+            "legacy_lifetime", "legacy_unlimited",
+        }
+        or not isinstance(period, str)
+        or (
+            plan not in {"enterprise", "legacy_unlimited"}
+            and not isinstance(reservation.get("reservation_id"), str)
+        )
+    ):
+        logger.error("Nieprawidłowa rezerwacja limitu dla użytkownika %s.", user_id)
+        return
+
+    if not release_quota(
+        user_id=user_id,
+        action=action,
+        plan=plan,
+        period=period,
+        reservation_id=reservation.get("reservation_id"),
+    ):
+        logger.error(
+            "Nie udało się zwolnić rezerwacji limitu dla użytkownika %s.",
+            user_id,
+        )
 
 
 # ==========================================
@@ -83,6 +131,46 @@ class ExportDocxRequest(BaseModel):
     tresc_wlasciwa: str
 
 
+def _optional_nonnegative_rate(variable_name: str) -> float | None:
+    value = os.getenv(variable_name)
+    if not value:
+        return None
+    try:
+        rate = float(value)
+    except ValueError:
+        logger.error("%s must be a non-negative number.", variable_name)
+        return None
+    if not math.isfinite(rate) or rate < 0:
+        logger.error("%s must be a finite non-negative number.", variable_name)
+        return None
+    return rate
+
+
+def _estimate_gemini_cost_pln(
+    prompt_tokens: int | None,
+    output_tokens: int | None,
+) -> float | None:
+    input_rate = _optional_nonnegative_rate(
+        "GEMINI_INPUT_USD_PER_MILLION_TOKENS"
+    )
+    output_rate = _optional_nonnegative_rate(
+        "GEMINI_OUTPUT_USD_PER_MILLION_TOKENS"
+    )
+    usd_to_pln = _optional_nonnegative_rate("USD_TO_PLN_RATE")
+    if (
+        prompt_tokens is None
+        or output_tokens is None
+        or input_rate is None
+        or output_rate is None
+        or usd_to_pln is None
+    ):
+        return None
+    usd_cost = (
+        prompt_tokens * input_rate + output_tokens * output_rate
+    ) / 1_000_000
+    return round(usd_cost * usd_to_pln, 6)
+
+
 # ==========================================
 # 2. MODUŁ ANONIMIZACJI RODO (OCHRONA DANYCH)
 # ==========================================
@@ -136,15 +224,7 @@ async def analyze_document(
     if len(file_bytes) > 15 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="Plik jest za duży (maksymalnie 15 MB).")
 
-    has_credit = check_and_consume_credit(user.id)
-    if not has_credit:
-        raise HTTPException(
-            status_code=402,
-            detail=(
-                "Osiągnięto limit analiz (10/mies. dla konta prywatnego, "
-                "20/mies. dla firm) lub brak wolnych kredytów."
-            ),
-        )
+    reservation = consume_quota(str(user.id), "analysis")
 
     opis_tonu = {
         "dyplomatyczny": "Ugodowy, uprzejmy, nastawiony na współpracę, rozłożenie na raty lub polubowne załatwienie sprawy.",
@@ -164,6 +244,9 @@ async def analyze_document(
         if client is None:
             client = get_genai_client()
 
+        learned_context = fetch_best_patterns(category="ZUS", tone=tone)
+        full_prompt = SYSTEM_INSTRUCTION_KLERO + learned_context
+
         response = client.models.generate_content(
             model="gemini-3.5-flash-lite",
             contents=[
@@ -174,7 +257,7 @@ async def analyze_document(
                 user_prompt,
             ],
             config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_INSTRUCTION_KLERO,
+                system_instruction=full_prompt,
                 response_mime_type="application/json",
                 response_schema=AnalizaKleroResponse,
                 temperature=0.2,  # Niska temperatura = wysoka precyzja i trzymanie się faktów
@@ -187,20 +270,60 @@ async def analyze_document(
         # Zabezpieczenie RODO w wygenerowanej treści
         wynik.projekt_pisma.tresc_wlasciwa = maskuj_dane_wrazliwe(wynik.projekt_pisma.tresc_wlasciwa)
 
+        usage = getattr(response, "usage_metadata", None)
+        prompt_tokens = getattr(usage, "prompt_token_count", None) if usage else None
+        output_tokens = getattr(usage, "candidates_token_count", None) if usage else None
+        log_business_event(
+            event_name="analysis_completed",
+            user_id=user.id,
+            api_cost_pln=_estimate_gemini_cost_pln(
+                prompt_tokens,
+                output_tokens,
+            ),
+            meta={
+                "model": getattr(response, "model_version", None) or "gemini-3.5-flash-lite",
+                "prompt_tokens": prompt_tokens,
+                "output_tokens": output_tokens,
+            },
+            source_key=f"analysis:{uuid4()}",
+        )
+
         return wynik
 
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Błąd przetwarzania silnika Klero: {str(e)}")
+    except HTTPException:
+        _release_quota_after_failure(
+            user_id=str(user.id),
+            action="analysis",
+            reservation=reservation,
+        )
+        raise
+    except Exception as exc:
+        _release_quota_after_failure(
+            user_id=str(user.id),
+            action="analysis",
+            reservation=reservation,
+        )
+        logger.exception("Błąd przetwarzania silnika Klero")
+        raise HTTPException(
+            status_code=502,
+            detail="Usługa analizy dokumentów jest chwilowo niedostępna.",
+        ) from exc
 
 
 # ==========================================
 # 5. ENDPOINT EKSPORTU DO GOTOWEGO PLIKU DOCX
 # ==========================================
 
-@app.post("/api/v1/export-docx")
-async def export_docx(data: ExportDocxRequest):
+def _generate_docx_response(data: ExportDocxRequest) -> StreamingResponse:
     """Generuje sformatowane pismo urzędowe/procesowe w formacie .docx."""
     doc = Document()
+
+    miejscowosc_i_data = maskuj_dane_wrazliwe(data.miejscowosc_i_data)
+    nadawca_dane = maskuj_dane_wrazliwe(data.nadawca_dane)
+    adresat_dane = maskuj_dane_wrazliwe(data.adresat_dane)
+    znak_sprawy = maskuj_dane_wrazliwe(data.znak_sprawy)
+    tytul_pisma = maskuj_dane_wrazliwe(data.tytul_pisma)
+    tresc_wlasciwa = maskuj_dane_wrazliwe(data.tresc_wlasciwa)
 
     for section in doc.sections:
         section.top_margin = Cm(2.5)
@@ -212,12 +335,12 @@ async def export_docx(data: ExportDocxRequest):
     style.font.name = "Times New Roman"
     style.font.size = Pt(12)
 
-    p_date = doc.add_paragraph(data.miejscowosc_i_data)
+    p_date = doc.add_paragraph(miejscowosc_i_data)
     p_date.alignment = WD_ALIGN_PARAGRAPH.RIGHT
 
     p_sender = doc.add_paragraph()
     p_sender.alignment = WD_ALIGN_PARAGRAPH.LEFT
-    run_sender = p_sender.add_run(data.nadawca_dane)
+    run_sender = p_sender.add_run(nadawca_dane)
     run_sender.bold = True
 
     table = doc.add_table(rows=1, cols=2)
@@ -225,27 +348,27 @@ async def export_docx(data: ExportDocxRequest):
     table.columns[0].width = Cm(8.0)
     table.columns[1].width = Cm(8.0)
     p_recipient = table.cell(0, 1).paragraphs[0]
-    run_recipient = p_recipient.add_run(data.adresat_dane)
+    run_recipient = p_recipient.add_run(adresat_dane)
     run_recipient.bold = True
 
     doc.add_paragraph()
 
-    if data.znak_sprawy and data.znak_sprawy.strip():
+    if znak_sprawy and znak_sprawy.strip():
         p_ref = doc.add_paragraph()
-        run_ref = p_ref.add_run(data.znak_sprawy)
+        run_ref = p_ref.add_run(znak_sprawy)
         run_ref.bold = True
 
     doc.add_paragraph()
 
     p_title = doc.add_paragraph()
     p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    run_title = p_title.add_run(data.tytul_pisma.upper())
+    run_title = p_title.add_run(tytul_pisma.upper())
     run_title.bold = True
     run_title.font.size = Pt(14)
 
     doc.add_paragraph()
 
-    for akapit in data.tresc_wlasciwa.split("\n"):
+    for akapit in tresc_wlasciwa.split("\n"):
         linia = akapit.strip()
         if linia:
             p_body = doc.add_paragraph(linia)
@@ -263,7 +386,7 @@ async def export_docx(data: ExportDocxRequest):
     doc.save(buffer)
     buffer.seek(0)
 
-    safe_filename = re.sub(r"[^a-zA-Z0-9_-]", "_", data.tytul_pisma[:30]) or "Pismo_Klero"
+    safe_filename = re.sub(r"[^a-zA-Z0-9_-]", "_", tytul_pisma[:30]) or "Pismo_Klero"
 
     return StreamingResponse(
         buffer,
@@ -272,12 +395,58 @@ async def export_docx(data: ExportDocxRequest):
     )
 
 
+@app.post("/api/v1/export-docx")
+async def export_docx(
+    data: ExportDocxRequest,
+    user=Depends(get_current_user),
+):
+    reservation = consume_quota(str(user.id), "docx")
+
+    try:
+        return _generate_docx_response(data)
+    except HTTPException:
+        _release_quota_after_failure(
+            user_id=str(user.id),
+            action="docx",
+            reservation=reservation,
+        )
+        raise
+    except Exception as exc:
+        _release_quota_after_failure(
+            user_id=str(user.id),
+            action="docx",
+            reservation=reservation,
+        )
+        logger.exception("Błąd generowania pliku DOCX")
+        raise HTTPException(
+            status_code=502,
+            detail="Usługa eksportu DOCX jest chwilowo niedostępna.",
+        ) from exc
+
+
 # ==========================================
 # 6. PROSTY INTERFEJS TESTOWY (DO TESTÓW NA ŻYWO)
 # ==========================================
 
 @app.get("/", response_class=HTMLResponse)
 async def test_ui():
+    promotion_cards = """
+                        <div class="plan">
+                            <span class="plan-name">3 miesiące</span>
+                            <span class="plan-price">64,99 zł</span>
+                            <span class="plan-discount">RABAT OK. 13,35%</span>
+                        </div>
+                        <div class="plan">
+                            <span class="plan-name">6 miesięcy</span>
+                            <span class="plan-price">104,99 zł</span>
+                            <span class="plan-discount">RABAT 30%</span>
+                        </div>
+                        <div class="plan featured">
+                            <span class="plan-name">12 miesięcy</span>
+                            <span class="plan-price">149,99 zł</span>
+                            <span class="plan-discount">RABAT 50%</span>
+                        </div>
+    """ if standard_promotion_active() else ""
     return """
     <!DOCTYPE html>
     <html lang="pl">
@@ -299,11 +468,37 @@ async def test_ui():
             .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
             .btn-docx { background: #059669; }
             .btn-docx:hover { background: #047857; }
+            .screen-label { display: inline-block; margin-bottom: 10px; padding: 4px 9px; border-radius: 999px; background: #dbeafe; color: #1d4ed8; font-size: 12px; font-weight: 800; letter-spacing: .04em; }
+            .usage-counter { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 18px 0 8px; padding: 14px 16px; border-radius: 12px; background: #eff6ff; border: 1px solid #bfdbfe; }
+            .usage-counter strong { display: block; color: #1e3a8a; font-size: 16px; }
+            .usage-counter span { color: #475569; font-size: 13px; }
+            .usage-number { flex: 0 0 auto; color: #1d4ed8; font-size: 28px; font-weight: 900; }
+            .pricing-box { margin: 18px 0; padding: 16px; border-radius: 14px; background: #f8fafc; border: 1px solid #e2e8f0; }
+            .docx-price { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding-bottom: 14px; border-bottom: 1px solid #e2e8f0; }
+            .docx-price strong { color: #0f172a; font-size: 15px; }
+            .docx-price span { color: #059669; font-size: 20px; font-weight: 900; }
+            .plans-title { margin: 14px 0 10px; color: #0f172a; font-size: 15px; }
+            .plans-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+            .plan { padding: 12px; border-radius: 10px; background: white; border: 1px solid #cbd5e1; }
+            .plan.featured { border-color: #2563eb; box-shadow: 0 0 0 1px #2563eb; }
+            .plan-name { display: block; color: #334155; font-size: 12px; font-weight: 700; }
+            .plan-price { display: block; margin-top: 4px; color: #0f172a; font-size: 18px; font-weight: 900; }
+            .plan-discount { display: inline-block; margin-top: 6px; padding: 3px 7px; border-radius: 999px; background: #dcfce7; color: #166534; font-size: 10px; font-weight: 800; }
+            @media (max-width: 560px) { .plans-grid { grid-template-columns: 1fr; } }
         </style>
     </head>
     <body>
         <div class="card">
+            <span class="screen-label">EKRAN 1</span>
             <h1>Klero Core v1.0 — Test Analizy Pisma</h1>
+            <div class="usage-counter">
+                <div>
+                    <strong>5 darmowych analiz miesięcznie</strong>
+                    <span>Limit odnowi się na początku następnego miesiąca.</span>
+                </div>
+            </div>
+            <label for="accessToken">Token dostępu użytkownika (panel testowy):</label>
+            <input type="password" id="accessToken" autocomplete="off" required>
             <form id="uploadForm">
                 <label>1. Wgraj zdjęcie pisma (JPG/PNG) lub plik PDF:</label>
                 <input type="file" id="fileInput" accept=".pdf,.jpg,.jpeg,.png,.webp" required>
@@ -345,6 +540,7 @@ async def test_ui():
             </div>
 
             <div class="card">
+                <span class="screen-label">EKRAN 3</span>
                 <h3>Uzupełnij dane i wygeneruj plik Word (.docx)</h3>
                 <ul id="brakujaceDane" style="color:#b45309;"></ul>
                 <div class="grid-2">
@@ -357,11 +553,32 @@ async def test_ui():
                 </div>
                 <label>Tytuł pisma:</label><input type="text" id="editTytul">
                 <label>Treść pisma:</label><textarea id="editTresc" rows="16"></textarea>
+                <div class="pricing-box">
+                    <div class="docx-price">
+                        <strong>Pobranie jednego pliku .DOCX bez abonamentu</strong>
+                        <span>2,00 zł</span>
+                    </div>
+                    <h4 class="plans-title">Abonament Standard — wybierz okres</h4>
+                    <p>Informacja o cenach; zakup nie jest dostępny w panelu testowym.</p>
+                    <div class="plans-grid">
+                        <div class="plan">
+                            <span class="plan-name">1 miesiąc</span>
+                            <span class="plan-price">25,00 zł</span>
+                        </div>
+                        <!-- STANDARD_PROMOTION_CARDS -->
+                    </div>
+                </div>
                 <button type="button" class="btn-docx" id="downloadDocxBtn">Pobierz dokument Word (.docx)</button>
             </div>
         </div>
 
         <script>
+            function authorizationHeaders() {
+                const token = document.getElementById('accessToken').value.trim();
+                if (!token) throw new Error('Podaj token dostępu użytkownika.');
+                return { 'Authorization': 'Bearer ' + token };
+            }
+
             document.getElementById('uploadForm').addEventListener('submit', async (e) => {
                 e.preventDefault();
                 const loader = document.getElementById('loader');
@@ -375,7 +592,11 @@ async def test_ui():
                 formData.append('dodatkowy_kontekst', document.getElementById('contextInput').value);
 
                 try {
-                    const res = await fetch('/api/v1/analyze', { method: 'POST', body: formData });
+                    const res = await fetch('/api/v1/analyze', {
+                        method: 'POST',
+                        headers: authorizationHeaders(),
+                        body: formData
+                    });
                     const data = await res.json();
                     if (!res.ok) throw new Error(data.detail || 'Błąd serwera');
 
@@ -405,9 +626,6 @@ async def test_ui():
                         brakiUl.appendChild(li);
                     });
 
-                    const pelnePismo = `${data.projekt_pisma.miejscowosc_i_data}\n\n${data.projekt_pisma.nadawca_dane}\n\n${data.projekt_pisma.adresat_dane}\n\n${data.projekt_pisma.znak_sprawy}\n\n${data.projekt_pisma.tytul_pisma}\n\n${data.projekt_pisma.tresc_wlasciwa}`;
-                    document.getElementById('trescPisma').innerText = pelnePismo;
-
                     // Uzupełnienie pól edycyjnych danymi z analizy
                     document.getElementById('editData').value = data.projekt_pisma.miejscowosc_i_data;
                     document.getElementById('editZnak').value = data.projekt_pisma.znak_sprawy;
@@ -427,41 +645,50 @@ async def test_ui():
             document.getElementById('downloadDocxBtn').addEventListener('click', async () => {
                 const loader = document.getElementById('loader');
                 loader.style.display = 'block';
+                try {
+                    // Pobranie wartości z pól edycyjnych
+                    const miejscowosc_i_data = document.getElementById('editData').value;
+                    const znak_sprawy = document.getElementById('editZnak').value;
+                    const nadawca_dane = document.getElementById('editNadawca').value;
+                    const adresat_dane = document.getElementById('editAdresat').value;
+                    const tytul_pisma = document.getElementById('editTytul').value;
+                    const tresc_wlasciwa = document.getElementById('editTresc').value;
 
-                // Pobranie wartości z pól edycyjnych
-                const miejscowosc_i_data = document.getElementById('editData').value;
-                const znak_sprawy = document.getElementById('editZnak').value;
-                const nadawca_dane = document.getElementById('editNadawca').value;
-                const adresat_dane = document.getElementById('editAdresat').value;
-                const tytul_pisma = document.getElementById('editTytul').value;
-                const tresc_wlasciwa = document.getElementById('editTresc').value;
+                    const response = await fetch('/api/v1/export-docx', {
+                        method: 'POST',
+                        headers: { ...authorizationHeaders(), 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            miejscowosc_i_data,
+                            nadawca_dane,
+                            adresat_dane,
+                            znak_sprawy,
+                            tytul_pisma,
+                            tresc_wlasciwa
+                        })
+                    });
 
-                const response = await fetch('/api/v1/export-docx', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        miejscowosc_i_data,
-                        nadawca_dane,
-                        adresat_dane,
-                        znak_sprawy,
-                        tytul_pisma,
-                        tresc_wlasciwa
-                    })
-                });
+                    if (!response.ok) {
+                        const errorData = await response.json().catch(() => ({}));
+                        throw new Error(errorData.detail || 'Nie udało się wygenerować pliku DOCX');
+                    }
 
-                const blob = await response.blob();
-                const url = window.URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.style.display = 'none';
-                a.href = url;
-                a.download = 'Pismo_Klero.docx';
-                document.body.appendChild(a);
-                a.click();
-                window.URL.revokeObjectURL(url);
-
-                loader.style.display = 'none';
+                    const blob = await response.blob();
+                    const url = window.URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.style.display = 'none';
+                    a.href = url;
+                    a.download = 'Pismo_Klero.docx';
+                    document.body.appendChild(a);
+                    a.click();
+                    window.URL.revokeObjectURL(url);
+                    document.body.removeChild(a);
+                } catch (err) {
+                    alert('Błąd eksportu: ' + err.message);
+                } finally {
+                    loader.style.display = 'none';
+                }
             });
         </script>
     </body>
     </html>
-    """
+    """.replace("<!-- STANDARD_PROMOTION_CARDS -->", promotion_cards)
