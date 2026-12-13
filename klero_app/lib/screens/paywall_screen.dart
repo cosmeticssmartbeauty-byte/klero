@@ -594,7 +594,8 @@ class _PaywallScreenState extends State<PaywallScreen> {
         ? 'Płatność jednorazowa za jedno pobranie DOCX, bez subskrypcji.'
         : kIsWeb
         ? 'Abonament odnawia się automatycznie na taki sam okres. Możesz go '
-              'anulować w dowolnym momencie w panelu Stripe (Konto i ustawienia).'
+              'anulować w dowolnym momencie ikoną „Zarządzaj subskrypcją” na '
+              'ekranie głównym.'
         : 'Abonament odnawia się automatycznie na taki sam okres. '
               'Możesz nim zarządzać lub go anulować w ustawieniach sklepu.';
 
