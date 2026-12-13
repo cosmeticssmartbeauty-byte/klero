@@ -1334,6 +1334,264 @@ async def create_enterprise_stripe_checkout(
     return {"checkout_url": session.url, "trial_applied": trial_applied}
 
 
+WEB_APP_URL = os.getenv("WEB_APP_URL", "https://app.smartbeautymedia.com").rstrip("/")
+
+# plan_code -> (cena w groszach, interval_count w miesiącach, tylko w promocji)
+WEB_STANDARD_PLANS = {
+    "std_1m": (2500, 1, False),
+    "std_3m": (6499, 3, True),
+    "std_6m": (10499, 6, True),
+    "std_12m": (14999, 12, True),
+}
+WEB_DOCX_PRICE_GROSZE = 200
+WEB_PLAN_LABELS = {
+    "std_1m": "Klero Standard — 1 miesiąc",
+    "std_3m": "Klero Standard — 3 miesiące",
+    "std_6m": "Klero Standard — 6 miesięcy",
+    "std_12m": "Klero Standard — 12 miesięcy",
+}
+
+
+class WebCheckoutRequest(BaseModel):
+    product: Literal["std_1m", "std_3m", "std_6m", "std_12m", "docx_single"]
+
+
+@billing_router.post("/billing/create-web-checkout")
+async def create_web_checkout(
+    body: WebCheckoutRequest,
+    authorization: str | None = Header(default=None),
+):
+    """Create a Stripe Checkout session for web purchases (Standard or one DOCX)."""
+    user = await get_current_user(authorization)
+    if not os.getenv("STRIPE_SECRET_KEY"):
+        raise HTTPException(status_code=503, detail="Płatności Stripe nie są skonfigurowane.")
+
+    client = get_supabase_client()
+    profile = (
+        client.table("user_profiles")
+        .select("email,stripe_customer_id,subscription_plan_code,subscription_expires_at")
+        .eq("id", user.id)
+        .maybe_single()
+        .execute()
+        .data
+    )
+    if not profile:
+        raise HTTPException(status_code=404, detail="Nie znaleziono profilu użytkownika.")
+
+    customer_kwargs: dict[str, Any] = {}
+    if profile.get("stripe_customer_id"):
+        customer_kwargs["customer"] = profile["stripe_customer_id"]
+    else:
+        email = user.email or profile.get("email")
+        if not email:
+            raise HTTPException(
+                status_code=400,
+                detail="Konto musi mieć przypisany adres e-mail do płatności.",
+            )
+        customer_kwargs["customer_email"] = email
+
+    common: dict[str, Any] = {
+        "client_reference_id": user.id,
+        "success_url": f"{WEB_APP_URL}/?payment=success",
+        "cancel_url": f"{WEB_APP_URL}/?payment=cancel",
+        **customer_kwargs,
+    }
+
+    if body.product == "docx_single":
+        params = {
+            **common,
+            "mode": "payment",
+            "line_items": [
+                {
+                    "price_data": {
+                        "currency": "pln",
+                        "unit_amount": WEB_DOCX_PRICE_GROSZE,
+                        "product_data": {"name": "Klero — jedno pobranie DOCX"},
+                    },
+                    "quantity": 1,
+                }
+            ],
+            "metadata": {"plan_type": "docx", "user_id": user.id},
+        }
+    else:
+        price, months, promo_only = WEB_STANDARD_PLANS[body.product]
+        if promo_only and not standard_promotion_active():
+            raise HTTPException(status_code=409, detail="Promocja nie jest już dostępna.")
+        current = profile.get("subscription_plan_code") or "free"
+        if current != "free" and _is_currently_active(
+            True, profile.get("subscription_expires_at")
+        ):
+            raise HTTPException(
+                status_code=409, detail="Konto ma już aktywną subskrypcję Standard."
+            )
+        metadata = {"plan_type": "standard", "plan_code": body.product, "user_id": user.id}
+        params = {
+            **common,
+            "mode": "subscription",
+            "line_items": [
+                {
+                    "price_data": {
+                        "currency": "pln",
+                        "unit_amount": price,
+                        "recurring": {"interval": "month", "interval_count": months},
+                        "product_data": {"name": WEB_PLAN_LABELS[body.product]},
+                    },
+                    "quantity": 1,
+                }
+            ],
+            "subscription_data": {"metadata": metadata},
+            "metadata": metadata,
+        }
+
+    try:
+        session = stripe.checkout.Session.create(**params)
+    except stripe.error.StripeError as exc:
+        logger.error("Stripe web checkout creation failed: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=502, detail="Nie udało się utworzyć sesji płatności."
+        ) from exc
+    if not session.url:
+        raise HTTPException(status_code=502, detail="Stripe nie zwrócił adresu płatności.")
+    return {"checkout_url": session.url}
+
+
+@billing_router.post("/billing/create-portal-session")
+async def create_portal_session(authorization: str | None = Header(default=None)):
+    """Open the Stripe customer portal to manage or cancel a web subscription."""
+    user = await get_current_user(authorization)
+    if not os.getenv("STRIPE_SECRET_KEY"):
+        raise HTTPException(status_code=503, detail="Płatności Stripe nie są skonfigurowane.")
+    profile = (
+        get_supabase_client()
+        .table("user_profiles")
+        .select("stripe_customer_id")
+        .eq("id", user.id)
+        .maybe_single()
+        .execute()
+        .data
+    )
+    customer_id = (profile or {}).get("stripe_customer_id")
+    if not customer_id:
+        raise HTTPException(
+            status_code=404, detail="Brak subskrypcji opłaconej przez Stripe."
+        )
+    try:
+        session = stripe.billing_portal.Session.create(
+            customer=customer_id, return_url=f"{WEB_APP_URL}/"
+        )
+    except stripe.error.StripeError as exc:
+        logger.error("Stripe portal creation failed: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=502, detail="Nie udało się otworzyć panelu subskrypcji."
+        ) from exc
+    return {"portal_url": session.url}
+
+
+def _sync_stripe_standard_subscription(event: dict[str, Any]) -> bool:
+    event_type = event.get("type")
+    item = event.get("data", {}).get("object", {})
+    if (item.get("metadata") or {}).get("plan_type") != "standard":
+        return False
+
+    subscription_id = (
+        item.get("subscription")
+        if event_type == "checkout.session.completed"
+        else item.get("id")
+    )
+    if not isinstance(subscription_id, str) or not subscription_id:
+        raise HTTPException(status_code=503, detail="Zdarzenie Stripe wymaga wyjaśnienia.")
+    try:
+        retrieved = stripe.Subscription.retrieve(subscription_id)
+    except stripe.error.StripeError as exc:
+        raise HTTPException(
+            status_code=503, detail="Nie udało się pobrać stanu subskrypcji Stripe."
+        ) from exc
+    subscription = (
+        retrieved.to_dict_recursive()
+        if hasattr(retrieved, "to_dict_recursive")
+        else dict(retrieved)
+    )
+    metadata = subscription.get("metadata") or {}
+    user_id = _required_user_uuid(metadata.get("user_id"))
+    plan = metadata.get("plan_code")
+    if not user_id or plan not in WEB_STANDARD_PLANS:
+        raise HTTPException(status_code=503, detail="Zdarzenie Stripe wymaga wyjaśnienia.")
+
+    status = subscription.get("status")
+    if status in {"past_due", "unpaid", "incomplete"}:
+        return True
+    period_end = _stripe_subscription_period_end(subscription)
+    now_ts = datetime.now(timezone.utc).timestamp()
+    if status in {"active", "trialing", "canceled"} and period_end is None:
+        raise HTTPException(status_code=503, detail="Zdarzenie Stripe wymaga wyjaśnienia.")
+    if status in {"active", "trialing"} or (
+        status == "canceled" and period_end is not None and period_end > now_ts
+    ):
+        new_plan = plan
+        expires = datetime.fromtimestamp(period_end, tz=timezone.utc).isoformat()
+    else:
+        new_plan, expires = "free", None
+
+    customer = subscription.get("customer")
+    try:
+        result = get_supabase_client().rpc(
+            "sync_stripe_standard",
+            {
+                "p_user_id": user_id,
+                "p_plan": new_plan,
+                "p_expires_at": expires,
+                "p_customer_id": customer if isinstance(customer, str) else None,
+            },
+        ).execute()
+    except (APIError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=503, detail="Nie udało się zapisać subskrypcji.") from exc
+    if result.data != "updated":
+        logger.error("Stripe Standard synchronization was rejected: %s", result.data)
+        raise HTTPException(status_code=503, detail="Nie udało się zapisać subskrypcji.")
+    if event_type == "checkout.session.completed":
+        log_business_event(
+            event_name="purchase_completed",
+            user_id=user_id,
+            revenue_pln=_stripe_amount_pln(item.get("amount_total"), item.get("currency")),
+            meta={"provider": "stripe", "product_type": plan},
+            source_key=f"stripe:{_required_event_id(event.get('id'))}",
+            is_recurring=False,
+        )
+    return True
+
+
+def _record_stripe_docx_purchase(event: dict[str, Any]) -> bool:
+    session = event.get("data", {}).get("object", {})
+    if (session.get("metadata") or {}).get("plan_type") != "docx":
+        return False
+    if session.get("payment_status") != "paid":
+        return True
+    user_id = _required_user_uuid(session.get("client_reference_id"))
+    session_id = session.get("id")
+    if not user_id or not isinstance(session_id, str):
+        raise HTTPException(status_code=503, detail="Zdarzenie Stripe wymaga wyjaśnienia.")
+    try:
+        result = get_supabase_client().rpc(
+            "record_stripe_docx_purchase",
+            {"p_user_id": user_id, "p_session_id": session_id},
+        ).execute()
+    except (APIError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=503, detail="Nie udało się zapisać zakupu DOCX.") from exc
+    if result.data not in {"applied", "duplicate"}:
+        logger.error("Stripe DOCX purchase was rejected: %s", result.data)
+        raise HTTPException(status_code=503, detail="Nie udało się zapisać zakupu DOCX.")
+    if result.data == "applied":
+        log_business_event(
+            event_name="purchase_completed",
+            user_id=user_id,
+            revenue_pln=_stripe_amount_pln(session.get("amount_total"), session.get("currency")),
+            meta={"provider": "stripe", "product_type": "docx_single"},
+            source_key=f"stripe:{_required_event_id(event.get('id'))}",
+            is_recurring=False,
+        )
+    return True
+
+
 @billing_router.post("/webhooks/revenuecat")
 async def revenuecat_webhook(
     request: Request,
@@ -1556,7 +1814,13 @@ async def stripe_webhook(
         "customer.subscription.created",
         "customer.subscription.updated",
         "customer.subscription.deleted",
-    } and _sync_stripe_enterprise_subscription(event):
+    } and (
+        _sync_stripe_enterprise_subscription(event)
+        or _sync_stripe_standard_subscription(event)
+    ):
+        return {"status": "ok"}
+
+    if event["type"] == "checkout.session.completed" and _record_stripe_docx_purchase(event):
         return {"status": "ok"}
 
     if event["type"] == "checkout.session.completed":
