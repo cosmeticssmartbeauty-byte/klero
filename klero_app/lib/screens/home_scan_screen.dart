@@ -1,7 +1,9 @@
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../services/klero_api_service.dart';
@@ -26,6 +28,33 @@ class _HomeScanScreenState extends State<HomeScanScreen> {
   String? _selectedName;
   String _selectedTone = 'formalny';
   bool _isLoading = false;
+
+  Future<void> _openSubscriptionPortal() async {
+    if (!kIsWeb) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Subskrypcją kupioną w aplikacji zarządzasz w ustawieniach '
+            'Apple App Store lub Google Play.',
+          ),
+        ),
+      );
+      return;
+    }
+    try {
+      final url = await _apiService.createPortalSession();
+      await launchUrl(Uri.parse(url), webOnlyWindowName: '_blank');
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Nie znaleziono subskrypcji opłaconej przez Stripe dla tego konta.',
+          ),
+        ),
+      );
+    }
+  }
 
   void _openTerms() {
     Navigator.of(
@@ -153,6 +182,11 @@ class _HomeScanScreenState extends State<HomeScanScreen> {
         title: const KleroBrandMark(compact: true),
         centerTitle: false,
         actions: [
+          IconButton(
+            onPressed: _openSubscriptionPortal,
+            tooltip: 'Zarządzaj subskrypcją',
+            icon: const Icon(Icons.manage_accounts_outlined),
+          ),
           IconButton(
             onPressed: _openTerms,
             tooltip: 'Regulamin',
