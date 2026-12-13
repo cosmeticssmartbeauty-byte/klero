@@ -1350,6 +1350,88 @@ WEB_PLAN_LABELS = {
     "std_6m": "Klero Standard — 6 miesięcy",
     "std_12m": "Klero Standard — 12 miesięcy",
 }
+WEB_STANDARD_BASE_PRICE_GROSZE = 2500
+
+
+def _set_standard_renewal_to_base_price(
+    subscription: dict[str, Any], plan: str
+) -> None:
+    plan_details = WEB_STANDARD_PLANS.get(plan)
+    if plan_details is None:
+        raise HTTPException(status_code=503, detail="Nieprawidłowy plan Standard.")
+    _, months, promo_only = plan_details
+    if not promo_only:
+        return
+
+    items = (subscription.get("items") or {}).get("data")
+    if not isinstance(items, list) or len(items) != 1:
+        raise HTTPException(
+            status_code=503,
+            detail="Nie udało się ustalić ceny odnowienia subskrypcji.",
+        )
+    item = items[0]
+    price = item.get("price") or item.get("plan") or {}
+    recurring = price.get("recurring") or {}
+    base_amount = WEB_STANDARD_BASE_PRICE_GROSZE * months
+    if (
+        price.get("currency") == "pln"
+        and price.get("unit_amount") == base_amount
+        and recurring.get("interval") == "month"
+        and recurring.get("interval_count") == months
+    ):
+        return
+
+    product = price.get("product")
+    product_id = product.get("id") if isinstance(product, dict) else product
+    item_id = item.get("id")
+    subscription_id = subscription.get("id")
+    quantity = item.get("quantity", 1)
+    if (
+        not isinstance(product_id, str)
+        or not product_id
+        or not isinstance(item_id, str)
+        or not item_id
+        or not isinstance(subscription_id, str)
+        or not subscription_id
+        or isinstance(quantity, bool)
+        or not isinstance(quantity, int)
+        or quantity < 1
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="Nie udało się ustalić ceny odnowienia subskrypcji.",
+        )
+
+    try:
+        base_price = stripe.Price.create(
+            product=product_id,
+            currency="pln",
+            unit_amount=base_amount,
+            recurring={"interval": "month", "interval_count": months},
+            idempotency_key=f"klero-standard-base-{subscription_id}-{plan}",
+        )
+        base_price_id = (
+            base_price.get("id") if isinstance(base_price, dict) else base_price.id
+        )
+        if not isinstance(base_price_id, str) or not base_price_id:
+            raise HTTPException(
+                status_code=503,
+                detail="Stripe nie zwrócił ceny odnowienia subskrypcji.",
+            )
+        stripe.Subscription.modify(
+            subscription_id,
+            items=[{"id": item_id, "price": base_price_id, "quantity": quantity}],
+            proration_behavior="none",
+            idempotency_key=f"klero-standard-base-{subscription_id}-{plan}-update",
+        )
+    except stripe.error.StripeError as exc:
+        logger.error(
+            "Stripe Standard renewal price update failed: %s", type(exc).__name__
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Nie udało się ustawić ceny odnowienia subskrypcji.",
+        ) from exc
 
 
 class WebCheckoutRequest(BaseModel):
@@ -1520,6 +1602,8 @@ def _sync_stripe_standard_subscription(event: dict[str, Any]) -> bool:
     status = subscription.get("status")
     if status in {"past_due", "unpaid", "incomplete"}:
         return True
+    if status in {"active", "trialing"}:
+        _set_standard_renewal_to_base_price(subscription, plan)
     period_end = _stripe_subscription_period_end(subscription)
     now_ts = datetime.now(timezone.utc).timestamp()
     if status in {"active", "trialing", "canceled"} and period_end is None:

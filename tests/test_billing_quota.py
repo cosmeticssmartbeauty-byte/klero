@@ -24,6 +24,64 @@ class _Rpc:
 
 
 class BillingQuotaTests(unittest.IsolatedAsyncioTestCase):
+    def test_promotional_standard_subscription_renews_at_base_price(self):
+        subscription = {
+            "id": "sub-standard-12m",
+            "items": {
+                "data": [{
+                    "id": "si-standard",
+                    "quantity": 1,
+                    "price": {
+                        "currency": "pln",
+                        "unit_amount": 14999,
+                        "product": "prod-standard",
+                        "recurring": {"interval": "month", "interval_count": 12},
+                    },
+                }]
+            },
+        }
+        with (
+            patch.object(billing.stripe.Price, "create", return_value={"id": "price-base"}) as create_price,
+            patch.object(billing.stripe.Subscription, "modify") as modify_subscription,
+        ):
+            billing._set_standard_renewal_to_base_price(subscription, "std_12m")
+
+        self.assertEqual(create_price.call_args.kwargs["unit_amount"], 30000)
+        self.assertEqual(
+            create_price.call_args.kwargs["recurring"],
+            {"interval": "month", "interval_count": 12},
+        )
+        modify_subscription.assert_called_once_with(
+            "sub-standard-12m",
+            items=[{"id": "si-standard", "price": "price-base", "quantity": 1}],
+            proration_behavior="none",
+            idempotency_key="klero-standard-base-sub-standard-12m-std_12m-update",
+        )
+
+    def test_standard_subscription_already_at_base_price_is_unchanged(self):
+        subscription = {
+            "id": "sub-standard-3m",
+            "items": {
+                "data": [{
+                    "id": "si-standard",
+                    "price": {
+                        "currency": "pln",
+                        "unit_amount": 7500,
+                        "product": "prod-standard",
+                        "recurring": {"interval": "month", "interval_count": 3},
+                    },
+                }]
+            },
+        }
+        with (
+            patch.object(billing.stripe.Price, "create") as create_price,
+            patch.object(billing.stripe.Subscription, "modify") as modify_subscription,
+        ):
+            billing._set_standard_renewal_to_base_price(subscription, "std_3m")
+
+        create_price.assert_not_called()
+        modify_subscription.assert_not_called()
+
     async def test_new_stripe_enterprise_checkout_is_disabled_by_default(self):
         with (
             patch.dict(os.environ, {"STRIPE_ENTERPRISE_CHECKOUT_ENABLED": ""}),
