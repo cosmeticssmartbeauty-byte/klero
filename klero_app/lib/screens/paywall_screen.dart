@@ -1,8 +1,9 @@
 import 'package:flutter/foundation.dart'
-    show defaultTargetPlatform, TargetPlatform;
+    show defaultTargetPlatform, kIsWeb, TargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:purchases_flutter/purchases_flutter.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../models/klero_models.dart';
 import '../services/klero_api_service.dart';
@@ -24,6 +25,25 @@ class _PaywallScreenState extends State<PaywallScreen> {
     defaultValue: false,
   );
   late final KleroApiService _apiService;
+
+  // Ceny płatności webowych (Stripe); muszą odpowiadać cennikowi backendu.
+  static const _webPrices = {
+    'klero_std_1m': '25,00 zł / mies.',
+    'klero_std_3m': '64,99 zł za 3 mies.',
+    'klero_std_6m': '104,99 zł za 6 mies.',
+    'klero_std_12m': '149,99 zł za 12 mies.',
+    'klero_docx_single_2pln': '2,00 zł',
+  };
+  static const _webProducts = {
+    'klero_std_1m': 'std_1m',
+    'klero_std_3m': 'std_3m',
+    'klero_std_6m': 'std_6m',
+    'klero_std_12m': 'std_12m',
+    'klero_docx_single_2pln': 'docx_single',
+  };
+  bool get _purchasesEnabled => kIsWeb || _paymentsVerified;
+  bool get _canPurchaseSelected =>
+      kIsWeb ? _webProducts.containsKey(_selectedPlan) : _selectedPackage != null;
 
   Offerings? _offerings;
   PromoStatus? _promoStatus;
@@ -78,10 +98,12 @@ class _PaywallScreenState extends State<PaywallScreen> {
     });
 
     try {
-      final offerings = await Purchases.getOfferings();
-      if (mounted) {
-        setState(() => _offerings = offerings);
-        await _loadEnterpriseTrialEligibility();
+      if (!kIsWeb) {
+        final offerings = await Purchases.getOfferings();
+        if (mounted) {
+          setState(() => _offerings = offerings);
+          await _loadEnterpriseTrialEligibility();
+        }
       }
     } on PlatformException catch (error) {
       if (mounted) {
@@ -169,7 +191,7 @@ class _PaywallScreenState extends State<PaywallScreen> {
   }
 
   Future<void> _executePurchase() async {
-    if (!_paymentsVerified) return;
+    if (!_purchasesEnabled) return;
     if (_promoStatus == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -202,6 +224,24 @@ class _PaywallScreenState extends State<PaywallScreen> {
         );
         return;
       }
+    }
+    if (kIsWeb) {
+      final product = _webProducts[_selectedPlan];
+      if (product == null) return;
+      setState(() => _isLoading = true);
+      try {
+        final url = await _apiService.createWebCheckout(product);
+        await launchUrl(Uri.parse(url), webOnlyWindowName: '_self');
+      } on Exception catch (error) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Nie udało się rozpocząć płatności: $error')),
+          );
+        }
+      } finally {
+        if (mounted) setState(() => _isLoading = false);
+      }
+      return;
     }
     final package = _selectedPackage;
     if (package == null) {
@@ -318,11 +358,13 @@ class _PaywallScreenState extends State<PaywallScreen> {
               ),
               const SizedBox(height: 12),
               Text(
-                package?.storeProduct.priceString ?? unavailableLabel,
+                kIsWeb
+                    ? (_webPrices[productType] ?? unavailableLabel)
+                    : package?.storeProduct.priceString ?? unavailableLabel,
                 style: TextStyle(
                   fontSize: 22,
                   fontWeight: FontWeight.bold,
-                  color: package == null
+                  color: package == null && !kIsWeb
                       ? KleroColors.mutedInk
                       : KleroColors.primary,
                 ),
@@ -488,6 +530,12 @@ class _PaywallScreenState extends State<PaywallScreen> {
   }
 
   String _getButtonLabel() {
+    if (kIsWeb) {
+      final price = _webPrices[_selectedPlan];
+      return _selectedPlan == 'klero_docx_single_2pln'
+          ? 'Zapłać za pobranie DOCX${price == null ? '' : ' — $price'}'
+          : 'Wykup abonament Standard${price == null ? '' : ' — $price'}';
+    }
     final selectedPrice = _selectedPackage?.storeProduct.priceString;
     switch (_selectedPlan) {
       case 'enterprise':
@@ -521,6 +569,9 @@ class _PaywallScreenState extends State<PaywallScreen> {
                     'Dostęp jest aktywny zgodnie ze statusem subskrypcji.'
         : _selectedPlan == 'klero_docx_single_2pln'
         ? 'Płatność jednorazowa za jedno pobranie DOCX, bez subskrypcji.'
+        : kIsWeb
+        ? 'Abonament odnawia się automatycznie na taki sam okres. Możesz go '
+              'anulować w dowolnym momencie w panelu Stripe (Konto i ustawienia).'
         : 'Abonament odnawia się automatycznie na taki sam okres. '
               'Możesz nim zarządzać lub go anulować w ustawieniach sklepu.';
 
@@ -599,7 +650,7 @@ class _PaywallScreenState extends State<PaywallScreen> {
                     ),
                     const SizedBox(height: 12),
                   ],
-                  if (_packages.isEmpty)
+                  if (_packages.isEmpty && !kIsWeb)
                     const Padding(
                       padding: EdgeInsets.only(bottom: 12),
                       child: Text(
@@ -651,10 +702,12 @@ class _PaywallScreenState extends State<PaywallScreen> {
                     unavailableLabel: 'Niedostępny w sklepie',
                     highlighted: false,
                   ),
-                  const SizedBox(height: 14),
-                  _buildEnterprisePlanCard(),
+                  if (!kIsWeb) ...[
+                    const SizedBox(height: 14),
+                    _buildEnterprisePlanCard(),
+                  ],
                   const SizedBox(height: 28),
-                  if (!_paymentsVerified) ...[
+                  if (!_purchasesEnabled) ...[
                     const Text(
                       'Zakupy są tymczasowo niedostępne do czasu weryfikacji płatności.',
                       textAlign: TextAlign.center,
@@ -663,9 +716,9 @@ class _PaywallScreenState extends State<PaywallScreen> {
                   ],
                   FilledButton(
                     onPressed:
-                        !_paymentsVerified ||
+                        !_purchasesEnabled ||
                             _isLoading ||
-                            _selectedPackage == null
+                            !_canPurchaseSelected
                         ? null
                         : _executePurchase,
                     style: FilledButton.styleFrom(

@@ -128,6 +128,37 @@ class KleroApiService {
     return PromoStatus.fromJson(decoded);
   }
 
+  Future<String> createWebCheckout(String product) async {
+    final response = await http.post(
+      Uri.parse('$baseUrl/api/v1/billing/create-web-checkout'),
+      headers: {..._authHeaders(), 'Content-Type': 'application/json'},
+      body: jsonEncode({'product': product}),
+    );
+    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+    if (response.statusCode != 200 ||
+        decoded is! Map<String, dynamic> ||
+        decoded['checkout_url'] is! String) {
+      final detail = decoded is Map ? decoded['detail'] : null;
+      throw Exception(detail ?? 'Nie udało się utworzyć płatności.');
+    }
+    return decoded['checkout_url'] as String;
+  }
+
+  Future<String> createPortalSession() async {
+    final response = await http.post(
+      Uri.parse('$baseUrl/api/v1/billing/create-portal-session'),
+      headers: _authHeaders(),
+    );
+    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+    if (response.statusCode != 200 ||
+        decoded is! Map<String, dynamic> ||
+        decoded['portal_url'] is! String) {
+      final detail = decoded is Map ? decoded['detail'] : null;
+      throw Exception(detail ?? 'Nie udało się otworzyć panelu subskrypcji.');
+    }
+    return decoded['portal_url'] as String;
+  }
+
   Future<DateTime> startEnterpriseTrial() async {
     final response = await http.post(
       Uri.parse('$baseUrl/api/v1/me/enterprise-trial'),
