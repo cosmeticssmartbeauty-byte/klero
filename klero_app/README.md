@@ -83,3 +83,5 @@ zwróci webhook; inne waluty zwiększają `purchases_without_pln_count`.
 traktuj ją jako estymację opartą na odebranych webhookach.
 W konfiguracji webhooka Stripe włącz także zdarzenie `invoice.paid`, aby
 raport obejmował płatności cykliczne Enterprise.
+
+Web build: GitHub Actions (build-web.yml) publishes to the web-build branch.
