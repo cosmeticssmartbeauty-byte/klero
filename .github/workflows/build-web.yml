@@ -28,7 +28,9 @@ jobs:
           cp build/web/index.html build/web/404.html
       - name: Publish to web-build branch
         run: |
-          cd klero_app/build/web
+          mkdir -p /tmp/out/build
+          cp -r klero_app/build/web /tmp/out/build/web
+          cd /tmp/out
           git init -b web-build
           git config user.name "github-actions"
           git config user.email "actions@github.com"
