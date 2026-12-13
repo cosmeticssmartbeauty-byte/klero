@@ -1,4 +1,4 @@
-import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -22,7 +22,8 @@ class _HomeScanScreenState extends State<HomeScanScreen> {
   final KleroApiService _apiService = KleroApiService();
   final TextEditingController _contextController = TextEditingController();
 
-  File? _selectedFile;
+  Uint8List? _selectedBytes;
+  String? _selectedName;
   String _selectedTone = 'formalny';
   bool _isLoading = false;
 
@@ -45,7 +46,12 @@ class _HomeScanScreenState extends State<HomeScanScreen> {
       imageQuality: 90,
     );
     if (photo != null && mounted) {
-      setState(() => _selectedFile = File(photo.path));
+      final bytes = await photo.readAsBytes();
+      if (!mounted) return;
+      setState(() {
+        _selectedBytes = bytes;
+        _selectedName = photo.name.isEmpty ? 'zdjecie.jpg' : photo.name;
+      });
     }
   }
 
@@ -53,14 +59,19 @@ class _HomeScanScreenState extends State<HomeScanScreen> {
     final result = await FilePicker.platform.pickFiles(
       type: FileType.custom,
       allowedExtensions: ['pdf', 'jpg', 'jpeg', 'png', 'webp'],
+      withData: true,
     );
-    if (result != null && result.files.single.path != null && mounted) {
-      setState(() => _selectedFile = File(result.files.single.path!));
+    final picked = result?.files.single;
+    if (picked != null && picked.bytes != null && mounted) {
+      setState(() {
+        _selectedBytes = picked.bytes;
+        _selectedName = picked.name;
+      });
     }
   }
 
   Future<void> _startAnalysis({int postPurchaseAttempt = 0}) async {
-    if (_selectedFile == null) {
+    if (_selectedBytes == null || _selectedName == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Najpierw zrób zdjęcie pisma lub wybierz plik PDF.'),
@@ -72,7 +83,8 @@ class _HomeScanScreenState extends State<HomeScanScreen> {
     setState(() => _isLoading = true);
     try {
       final result = await _apiService.analyzeDocument(
-        file: _selectedFile!,
+        bytes: _selectedBytes!,
+        fileName: _selectedName!,
         tone: _selectedTone,
         dodatkowyKontekst: _contextController.text.trim(),
       );
@@ -196,7 +208,7 @@ class _HomeScanScreenState extends State<HomeScanScreen> {
                 ),
               ],
             ),
-            if (_selectedFile != null) ...[
+            if (_selectedBytes != null && _selectedName != null) ...[
               const SizedBox(height: 16),
               Container(
                 padding: const EdgeInsets.all(12),
@@ -214,14 +226,17 @@ class _HomeScanScreenState extends State<HomeScanScreen> {
                     const SizedBox(width: 10),
                     Expanded(
                       child: Text(
-                        _selectedFile!.path.split(Platform.pathSeparator).last,
+                        _selectedName!,
                         style: const TextStyle(fontWeight: FontWeight.w600),
                         overflow: TextOverflow.ellipsis,
                       ),
                     ),
                     IconButton(
                       icon: const Icon(Icons.close, size: 20),
-                      onPressed: () => setState(() => _selectedFile = null),
+                      onPressed: () => setState(() {
+                        _selectedBytes = null;
+                        _selectedName = null;
+                      }),
                     ),
                   ],
                 ),

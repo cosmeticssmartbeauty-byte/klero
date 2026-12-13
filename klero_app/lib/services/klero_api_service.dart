@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
@@ -73,7 +74,8 @@ class KleroApiService {
   }
 
   Future<AnalizaKleroResponse> analyzeDocument({
-    required File file,
+    required Uint8List bytes,
+    required String fileName,
     required String tone,
     String dodatkowyKontekst = '',
   }) async {
@@ -82,10 +84,11 @@ class KleroApiService {
       ..fields['tone'] = tone
       ..fields['dodatkowy_kontekst'] = dodatkowyKontekst
       ..files.add(
-        await http.MultipartFile.fromPath(
+        http.MultipartFile.fromBytes(
           'file',
-          file.path,
-          contentType: _resolveMimeType(file.path),
+          bytes,
+          filename: fileName,
+          contentType: _resolveMimeType(fileName),
         ),
       );
     request.headers.addAll(_authHeaders());
