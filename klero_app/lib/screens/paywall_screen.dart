@@ -34,6 +34,14 @@ class _PaywallScreenState extends State<PaywallScreen> {
     'klero_std_12m': '149,99 zł za 12 mies.',
     'klero_docx_single_2pln': '2,00 zł',
   };
+  static const _webRenewalDetails = {
+    'klero_std_3m':
+        'Cena promocyjna za pierwszy okres. Następnie 75,00 zł co 3 miesiące.',
+    'klero_std_6m':
+        'Cena promocyjna za pierwszy okres. Następnie 150,00 zł co 6 miesięcy.',
+    'klero_std_12m':
+        'Cena promocyjna za pierwszy okres. Następnie 300,00 zł co 12 miesięcy.',
+  };
   static const _webProducts = {
     'klero_std_1m': 'std_1m',
     'klero_std_3m': 'std_3m',
@@ -322,6 +330,9 @@ class _PaywallScreenState extends State<PaywallScreen> {
   }) {
     final isSelected = _selectedPlan == productType;
     final package = _packageFor(productType);
+    final visibleDescription = kIsWeb
+        ? (_webRenewalDetails[productType] ?? description)
+        : description;
 
     return Material(
       color: isSelected ? KleroColors.paleBlue : KleroColors.surface,
@@ -376,7 +387,7 @@ class _PaywallScreenState extends State<PaywallScreen> {
               ),
               const SizedBox(height: 8),
               Text(
-                description,
+                visibleDescription,
                 style: const TextStyle(fontSize: 13, color: Colors.black87),
               ),
               const SizedBox(height: 12),
