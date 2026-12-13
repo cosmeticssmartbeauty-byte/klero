@@ -212,6 +212,34 @@ class KleroApiService {
     }
   }
 
+  Future<Uint8List> exportDocxBytes({
+    required String miejscowoscIData,
+    required String nadawcaDane,
+    required String adresatDane,
+    required String znakSprawy,
+    required String tytulPisma,
+    required String trescWlasciwa,
+  }) async {
+    final exportRequest = ExportDocxRequest(
+      miejscowoscIData: miejscowoscIData,
+      nadawcaDane: nadawcaDane,
+      adresatDane: adresatDane,
+      znakSprawy: znakSprawy,
+      tytulPisma: tytulPisma,
+      trescWlasciwa: trescWlasciwa,
+    );
+    final response = await http.post(
+      Uri.parse('$baseUrl/api/v1/export-docx'),
+      headers: {..._authHeaders(), 'Content-Type': 'application/json'},
+      body: jsonEncode(exportRequest.toJson()),
+    );
+    if (response.statusCode == 200) return response.bodyBytes;
+    if (response.statusCode == 402) throw docxFailureForResponse(response);
+    throw Exception(
+      'Nie udało się wygenerować pliku DOCX (${response.statusCode})',
+    );
+  }
+
   Future<File> exportAndSaveDocx({
     required String miejscowoscIData,
     required String nadawcaDane,

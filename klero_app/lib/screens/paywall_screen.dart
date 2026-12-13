@@ -231,7 +231,30 @@ class _PaywallScreenState extends State<PaywallScreen> {
       setState(() => _isLoading = true);
       try {
         final url = await _apiService.createWebCheckout(product);
-        await launchUrl(Uri.parse(url), webOnlyWindowName: '_self');
+        await launchUrl(Uri.parse(url), webOnlyWindowName: '_blank');
+        if (!mounted) return;
+        final paid = await showDialog<bool>(
+          context: context,
+          barrierDismissible: false,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Dokończ płatność'),
+            content: const Text(
+              'Płatność otworzyła się w nowej karcie. Po jej zakończeniu '
+              'wróć tutaj i kliknij „Zapłaciłem(-am)".',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Anuluj'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Zapłaciłem(-am)'),
+              ),
+            ],
+          ),
+        );
+        if (paid == true && mounted) Navigator.pop(context, true);
       } on Exception catch (error) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(

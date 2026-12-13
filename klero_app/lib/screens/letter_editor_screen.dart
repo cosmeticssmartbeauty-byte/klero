@@ -1,7 +1,9 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:open_filex/open_filex.dart';
 
 import '../models/klero_models.dart';
+import '../services/file_download.dart';
 import '../services/klero_api_service.dart';
 import '../theme/klero_design_system.dart';
 import 'paywall_screen.dart';
@@ -54,18 +56,38 @@ class _LetterEditorScreenState extends State<LetterEditorScreen> {
   Future<void> _downloadAndOpenDocx({int postPurchaseAttempt = 0}) async {
     setState(() => _isExporting = true);
     try {
-      final file = await _apiService.exportAndSaveDocx(
-        miejscowoscIData: _dataCtrl.text,
-        nadawcaDane: _nadawcaCtrl.text,
-        adresatDane: _adresatCtrl.text,
-        znakSprawy: _znakCtrl.text,
-        tytulPisma: _tytulCtrl.text,
-        trescWlasciwa: _trescCtrl.text,
-      );
+      if (kIsWeb) {
+        final bytes = await _apiService.exportDocxBytes(
+          miejscowoscIData: _dataCtrl.text,
+          nadawcaDane: _nadawcaCtrl.text,
+          adresatDane: _adresatCtrl.text,
+          znakSprawy: _znakCtrl.text,
+          tytulPisma: _tytulCtrl.text,
+          trescWlasciwa: _trescCtrl.text,
+        );
+        final safeName = _tytulCtrl.text
+            .replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_')
+            .padRight(10, '_')
+            .substring(0, 10);
+        downloadBytes(
+          bytes,
+          'Klero_$safeName.docx',
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        );
+      } else {
+        final file = await _apiService.exportAndSaveDocx(
+          miejscowoscIData: _dataCtrl.text,
+          nadawcaDane: _nadawcaCtrl.text,
+          adresatDane: _adresatCtrl.text,
+          znakSprawy: _znakCtrl.text,
+          tytulPisma: _tytulCtrl.text,
+          trescWlasciwa: _trescCtrl.text,
+        );
 
-      final result = await OpenFilex.open(file.path);
-      if (result.type != ResultType.done) {
-        throw Exception(result.message);
+        final result = await OpenFilex.open(file.path);
+        if (result.type != ResultType.done) {
+          throw Exception(result.message);
+        }
       }
     } on DocxPaymentRequiredException {
       if (!mounted) return;
@@ -204,11 +226,15 @@ class _LetterEditorScreenState extends State<LetterEditorScreen> {
             const SizedBox(height: 12),
             const KleroSectionHeading(
               title: 'Treść pisma',
-              description: 'Możesz edytować projekt przed eksportem do DOCX.',
+              description:
+                  'Możesz edytować projekt przed eksportem do DOCX. '
+                  'Kopiowanie treści jest wyłączone — gotowe pismo pobierzesz jako plik DOCX.',
             ),
             const SizedBox(height: KleroSpacing.md),
             TextField(
               controller: _tytulCtrl,
+              enableInteractiveSelection: false,
+              contextMenuBuilder: (_, _) => const SizedBox.shrink(),
               decoration: const InputDecoration(
                 labelText: 'Tytuł pisma',
                 border: OutlineInputBorder(),
@@ -218,6 +244,8 @@ class _LetterEditorScreenState extends State<LetterEditorScreen> {
             TextField(
               controller: _trescCtrl,
               maxLines: 14,
+              enableInteractiveSelection: false,
+              contextMenuBuilder: (_, _) => const SizedBox.shrink(),
               decoration: const InputDecoration(
                 labelText: 'Treść pisma',
                 border: OutlineInputBorder(),
