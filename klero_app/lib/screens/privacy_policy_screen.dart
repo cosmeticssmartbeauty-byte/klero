@@ -66,7 +66,7 @@ class PrivacyPolicyScreen extends StatelessWidget {
       'Przysługuje Ci prawo do:',
       '1. dostępu do swoich danych oraz otrzymania ich kopii;',
       '2. sprostowania (poprawiania) nieprawidłowych danych;',
-      '3. usunięcia danych („prawo do bycia zapomnianym”) – możesz samodzielnie usunąć swoje Konto w ustawieniach Aplikacji;',
+      '3. usunięcia danych („prawo do bycia zapomnianym”) – żądanie usunięcia Konta możesz wysłać na adres cosmeticssmartbeauty@gmail.com;',
       '4. ograniczenia przetwarzania oraz przenoszenia danych;',
       '5. wniesienia skargi do organu nadzorczego – Prezesa Urzędu Ochrony Danych Osobowych (PUODO), ul. Stawki 2, 00-193 Warszawa.',
     ]),
