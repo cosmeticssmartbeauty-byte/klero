@@ -1,0 +1,39 @@
+name: Build Flutter web
+
+on:
+  push:
+    branches: [main, web-app]
+    paths: ['klero_app/**', '.github/workflows/build-web.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Build
+        working-directory: klero_app
+        run: |
+          flutter pub get
+          flutter build web --release \
+            --dart-define=SUPABASE_URL=${{ vars.SUPABASE_URL }} \
+            --dart-define=SUPABASE_ANON_KEY=${{ vars.SUPABASE_ANON_KEY }} \
+            --dart-define=API_BASE_URL=${{ vars.API_BASE_URL }}
+          cp build/web/index.html build/web/404.html
+      - name: Publish to web-build branch
+        run: |
+          mkdir -p /tmp/out/build
+          cp -r klero_app/build/web /tmp/out/build/web
+          cd /tmp/out
+          git init -b web-build
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add -A
+          git commit -m "Build web ${GITHUB_SHA}"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" web-build
