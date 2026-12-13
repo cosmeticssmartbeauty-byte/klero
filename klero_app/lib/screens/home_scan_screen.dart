@@ -1,0 +1,294 @@
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+
+import '../services/klero_api_service.dart';
+import 'paywall_screen.dart';
+import 'analysis_result_screen.dart';
+import 'privacy_policy_screen.dart';
+import 'terms_screen.dart';
+import '../theme/klero_design_system.dart';
+
+class HomeScanScreen extends StatefulWidget {
+  const HomeScanScreen({super.key});
+
+  @override
+  State<HomeScanScreen> createState() => _HomeScanScreenState();
+}
+
+class _HomeScanScreenState extends State<HomeScanScreen> {
+  final KleroApiService _apiService = KleroApiService();
+  final TextEditingController _contextController = TextEditingController();
+
+  File? _selectedFile;
+  String _selectedTone = 'formalny';
+  bool _isLoading = false;
+
+  void _openTerms() {
+    Navigator.of(
+      context,
+    ).push<void>(MaterialPageRoute<void>(builder: (_) => const TermsScreen()));
+  }
+
+  void _openPrivacyPolicy() {
+    Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(builder: (_) => const PrivacyPolicyScreen()),
+    );
+  }
+
+  Future<void> _pickFromCamera() async {
+    final picker = ImagePicker();
+    final photo = await picker.pickImage(
+      source: ImageSource.camera,
+      imageQuality: 90,
+    );
+    if (photo != null && mounted) {
+      setState(() => _selectedFile = File(photo.path));
+    }
+  }
+
+  Future<void> _pickFileOrPdf() async {
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['pdf', 'jpg', 'jpeg', 'png', 'webp'],
+    );
+    if (result != null && result.files.single.path != null && mounted) {
+      setState(() => _selectedFile = File(result.files.single.path!));
+    }
+  }
+
+  Future<void> _startAnalysis({int postPurchaseAttempt = 0}) async {
+    if (_selectedFile == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Najpierw zrób zdjęcie pisma lub wybierz plik PDF.'),
+        ),
+      );
+      return;
+    }
+
+    setState(() => _isLoading = true);
+    try {
+      final result = await _apiService.analyzeDocument(
+        file: _selectedFile!,
+        tone: _selectedTone,
+        dodatkowyKontekst: _contextController.text.trim(),
+      );
+
+      if (!mounted) return;
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => AnalysisResultScreen(
+            analysis: result,
+            apiService: _apiService,
+            selectedTone: _selectedTone,
+          ),
+        ),
+      );
+    } on QuotaExceededException {
+      if (!mounted) return;
+      if (postPurchaseAttempt == 0) {
+        final purchaseCompleted = await Navigator.push<bool>(
+          context,
+          MaterialPageRoute(builder: (_) => const PaywallScreen()),
+        );
+        if (!mounted || purchaseCompleted != true) return;
+        await Future<void>.delayed(const Duration(seconds: 1));
+        if (mounted) {
+          await _startAnalysis(postPurchaseAttempt: 1);
+        }
+      } else if (postPurchaseAttempt < 3) {
+        await Future<void>.delayed(Duration(seconds: postPurchaseAttempt));
+        if (mounted) {
+          await _startAnalysis(postPurchaseAttempt: postPurchaseAttempt + 1);
+        }
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Zakup został przyjęty. Kredyt jeszcze się nie pojawił; '
+              'spróbuj ponownie za chwilę.',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(e.toString()),
+          backgroundColor: Colors.red.shade700,
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  @override
+  void dispose() {
+    _contextController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const KleroBrandMark(compact: true),
+        centerTitle: false,
+        actions: [
+          IconButton(
+            onPressed: _openTerms,
+            tooltip: 'Regulamin',
+            icon: const Icon(Icons.policy_outlined),
+          ),
+          IconButton(
+            onPressed: _openPrivacyPolicy,
+            tooltip: 'Polityka prywatności',
+            icon: const Icon(Icons.privacy_tip_outlined),
+          ),
+        ],
+      ),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const KleroPageHeader(
+              eyebrow: 'ANALIZA DOKUMENTU',
+              title: 'Przeanalizuj pismo urzędowe',
+              description:
+                  'Zrób zdjęcie lub wgraj PDF. Klero uporządkuje najważniejsze '
+                  'informacje, terminy i możliwe dalsze kroki.',
+            ),
+            const SizedBox(height: KleroSpacing.lg),
+            const KleroSectionHeading(
+              title: '1. Dodaj dokument',
+              description: 'Zrób zdjęcie lub wybierz plik z urządzenia.',
+            ),
+            const SizedBox(height: KleroSpacing.md),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: _isLoading ? null : _pickFromCamera,
+                    icon: const Icon(Icons.camera_alt_outlined),
+                    label: const Text('Zrób zdjęcie'),
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(vertical: 16),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: _isLoading ? null : _pickFileOrPdf,
+                    icon: const Icon(Icons.upload_file_outlined),
+                    label: const Text('Wgraj PDF / Plik'),
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(vertical: 16),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            if (_selectedFile != null) ...[
+              const SizedBox(height: 16),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: KleroColors.paleBlue,
+                  borderRadius: BorderRadius.circular(KleroRadii.control),
+                  border: Border.all(color: KleroColors.border),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.description_outlined,
+                      color: KleroColors.primary,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        _selectedFile!.path.split(Platform.pathSeparator).last,
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.close, size: 20),
+                      onPressed: () => setState(() => _selectedFile = null),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            const SizedBox(height: KleroSpacing.lg),
+            const KleroSectionHeading(
+              title: '2. Wybierz styl odpowiedzi',
+              description: 'Dopasuj ton pisma do sytuacji.',
+            ),
+            const SizedBox(height: KleroSpacing.md),
+            SegmentedButton<String>(
+              segments: const [
+                ButtonSegment(value: 'dyplomatyczny', label: Text('Ugodowy')),
+                ButtonSegment(value: 'formalny', label: Text('Formalny')),
+                ButtonSegment(value: 'twardy_procesowy', label: Text('Twardy')),
+              ],
+              selected: {_selectedTone},
+              onSelectionChanged: (newSelection) {
+                setState(() => _selectedTone = newSelection.first);
+              },
+            ),
+            const SizedBox(height: KleroSpacing.lg),
+            const KleroSectionHeading(
+              title: '3. Dodaj kontekst',
+              description: 'Informacje uzupełniające są opcjonalne.',
+            ),
+            const SizedBox(height: KleroSpacing.md),
+            TextField(
+              controller: _contextController,
+              maxLines: 3,
+              decoration: InputDecoration(
+                hintText: 'Np. Odebrałem list polecony wczoraj, kwota została już zapłacona...',
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+              ),
+            ),
+            const SizedBox(height: 28),
+            FilledButton(
+              onPressed: _isLoading ? null : _startAnalysis,
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(vertical: 16),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+              child: _isLoading
+                  ? const SizedBox(
+                      height: 22,
+                      width: 22,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2.5,
+                        color: Colors.white,
+                      ),
+                    )
+                  : const Text(
+                      'Analizuj dokument',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
