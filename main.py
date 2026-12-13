@@ -6,6 +6,7 @@ import math
 from typing import List, Literal
 from uuid import uuid4
 from fastapi import Depends, FastAPI, UploadFile, File, Form, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from google import genai
@@ -39,6 +40,21 @@ client = None
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Klero Core API", version="1.1.0")
+
+# Frontend webowy działa na innej domenie niż API; origin listy w CORS_ALLOWED_ORIGINS (po przecinku).
+_cors_origins = [
+    origin.strip()
+    for origin in os.getenv(
+        "CORS_ALLOWED_ORIGINS", "https://app.smartbeautymedia.com"
+    ).split(",")
+    if origin.strip()
+]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+)
 app.include_router(billing_router)
 app.include_router(learning_router)
 
