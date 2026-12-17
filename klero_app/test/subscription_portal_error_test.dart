@@ -6,8 +6,8 @@ import 'package:klero_app/services/klero_api_service.dart';
 
 void main() {
   test('only the specific missing subscription response claims no subscription', () {
-    final missing = http.Response(
-      jsonEncode({'detail': 'Brak subskrypcji opłaconej przez Stripe.'}),
+    final missing = http.Response.bytes(
+      utf8.encode(jsonEncode({'detail': 'Brak subskrypcji opłaconej przez Stripe.'})),
       404,
     );
     expect(portalFailureForResponse(missing).message, contains('Nie znaleziono'));
