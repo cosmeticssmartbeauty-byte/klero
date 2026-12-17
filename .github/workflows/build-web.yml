@@ -21,6 +21,7 @@ jobs:
         working-directory: klero_app
         run: |
           flutter pub get
+          flutter test test/subscription_portal_error_test.dart test/docx_payment_error_test.dart
           flutter build web --release \
             --dart-define=SUPABASE_URL=${{ vars.SUPABASE_URL }} \
             --dart-define=SUPABASE_ANON_KEY=${{ vars.SUPABASE_ANON_KEY }} \

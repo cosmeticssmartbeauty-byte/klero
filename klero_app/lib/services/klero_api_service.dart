@@ -24,6 +24,38 @@ class DocxPaymentRequiredException implements Exception {
       'Wymagana płatność 2,00 zł lub aktywny abonament za pobranie pliku DOCX.';
 }
 
+class SubscriptionPortalException implements Exception {
+  final String message;
+
+  const SubscriptionPortalException(this.message);
+
+  @override
+  String toString() => message;
+}
+
+SubscriptionPortalException portalFailureForResponse(http.Response response) {
+  if (response.statusCode == 401 || response.statusCode == 403) {
+    return const SubscriptionPortalException(
+      'Sesja wygasła lub dostęp jest niedozwolony. Zaloguj się ponownie.',
+    );
+  }
+  if (response.statusCode == 404) {
+    try {
+      final body = jsonDecode(utf8.decode(response.bodyBytes));
+      if (body is Map && body['detail'] == 'Brak subskrypcji opłaconej przez Stripe.') {
+        return const SubscriptionPortalException(
+          'Nie znaleziono subskrypcji opłaconej przez Stripe dla tego konta.',
+        );
+      }
+    } on FormatException {
+      // An unexpected response is treated as a service failure below.
+    }
+  }
+  return const SubscriptionPortalException(
+    'Nie udało się otworzyć panelu subskrypcji. Spróbuj ponownie później.',
+  );
+}
+
 Exception docxFailureForResponse(http.Response response) {
   final Object? body;
   try {
@@ -149,12 +181,14 @@ class KleroApiService {
       Uri.parse('$baseUrl/api/v1/billing/create-portal-session'),
       headers: _authHeaders(),
     );
+    if (response.statusCode != 200) {
+      throw portalFailureForResponse(response);
+    }
     final decoded = jsonDecode(utf8.decode(response.bodyBytes));
-    if (response.statusCode != 200 ||
-        decoded is! Map<String, dynamic> ||
-        decoded['portal_url'] is! String) {
-      final detail = decoded is Map ? decoded['detail'] : null;
-      throw Exception(detail ?? 'Nie udało się otworzyć panelu subskrypcji.');
+    if (decoded is! Map<String, dynamic> || decoded['portal_url'] is! String) {
+      throw const SubscriptionPortalException(
+        'Nie udało się otworzyć panelu subskrypcji. Spróbuj ponownie później.',
+      );
     }
     return decoded['portal_url'] as String;
   }
@@ -183,33 +217,6 @@ class KleroApiService {
     }
 
     return DateTime.parse(decoded['expires_at'] as String);
-  }
-
-  Future<void> sendLearningFeedback({
-    required String documentCategory,
-    required String tone,
-    required String issueSummary,
-    required String finalResponseText,
-    required bool isPositive,
-  }) async {
-    final response = await http.post(
-      Uri.parse('$baseUrl/api/v1/learning/feedback'),
-      headers: {..._authHeaders(), 'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'document_category': documentCategory,
-        'tone': tone,
-        'issue_summary': issueSummary,
-        'final_response_text': finalResponseText,
-        'is_positive': isPositive,
-      }),
-    );
-
-    if (response.statusCode != 200) {
-      final errorBody = utf8.decode(response.bodyBytes);
-      throw Exception(
-        'Nie udało się wysłać oceny (${response.statusCode}): $errorBody',
-      );
-    }
   }
 
   Future<Uint8List> exportDocxBytes({

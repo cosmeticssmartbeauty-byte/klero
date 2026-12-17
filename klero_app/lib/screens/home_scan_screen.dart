@@ -43,13 +43,23 @@ class _HomeScanScreenState extends State<HomeScanScreen> {
     }
     try {
       final url = await _apiService.createPortalSession();
-      await launchUrl(Uri.parse(url), webOnlyWindowName: '_blank');
+      final opened = await launchUrl(Uri.parse(url), webOnlyWindowName: '_blank');
+      if (!opened) {
+        throw const SubscriptionPortalException(
+          'Nie udało się otworzyć panelu. Sprawdź, czy przeglądarka nie blokuje nowych kart.',
+        );
+      }
+    } on SubscriptionPortalException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(e.message)),
+      );
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
+        const SnackBar(
           content: Text(
-            'Nie znaleziono subskrypcji opłaconej przez Stripe dla tego konta.',
+            'Nie udało się otworzyć panelu subskrypcji. Sprawdź połączenie i spróbuj ponownie.',
           ),
         ),
       );
