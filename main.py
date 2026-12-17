@@ -24,7 +24,7 @@ from billing import (
     release_quota,
     standard_promotion_active,
 )
-from learning_engine import fetch_best_patterns, learning_router
+from learning_engine import learning_router
 
 # Load the .env file relative to the location of main.py
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), ".env"))
@@ -260,9 +260,6 @@ async def analyze_document(
         if client is None:
             client = get_genai_client()
 
-        learned_context = fetch_best_patterns(category="ZUS", tone=tone)
-        full_prompt = SYSTEM_INSTRUCTION_KLERO + learned_context
-
         response = client.models.generate_content(
             model="gemini-3.5-flash-lite",
             contents=[
@@ -273,7 +270,7 @@ async def analyze_document(
                 user_prompt,
             ],
             config=types.GenerateContentConfig(
-                system_instruction=full_prompt,
+                system_instruction=SYSTEM_INSTRUCTION_KLERO,
                 response_mime_type="application/json",
                 response_schema=AnalizaKleroResponse,
                 temperature=0.2,  # Niska temperatura = wysoka precyzja i trzymanie się faktów

@@ -1,78 +1,101 @@
 import unittest
+from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from learning_engine import (
-    FeedbackPayload,
-    anonymize_legal_text,
-    normalize_document_category,
-    submit_analysis_feedback,
-)
+from fastapi import HTTPException, UploadFile
+from fastapi.testclient import TestClient
+from starlette.datastructures import Headers
+
+import main
+from learning_engine import FeedbackPayload, submit_analysis_feedback
 
 
 class LearningEngineTests(unittest.IsolatedAsyncioTestCase):
-    def test_anonymize_legal_text_masks_sensitive_values(self):
-        text = "PESEL 12345678901, NIP 123-456-78-90, kod 00-123, dnia 01.02.2025, 125,50 zł"
+    async def test_old_client_gets_explicit_unavailable_response(self):
+        body = {
+            "document_category": "ZUS",
+            "tone": "formalny",
+            "issue_summary": "Przykładowy opis",
+            "final_response_text": "Przykładowa odpowiedź",
+            "is_positive": True,
+        }
+        with patch("learning_engine.get_current_user", new_callable=AsyncMock):
+            with TestClient(main.app) as client:
+                response = client.post(
+                    "/api/v1/learning/feedback",
+                    headers={"Authorization": "Bearer token"},
+                    json=body,
+                )
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("tymczasowo niedostępne", response.json()["detail"])
 
-        anonymized = anonymize_legal_text(text)
+    async def test_feedback_is_unavailable_for_both_ratings(self):
+        for is_positive in (True, False):
+            with self.subTest(is_positive=is_positive):
+                payload = FeedbackPayload(
+                    document_category="ZUS",
+                    tone="formalny",
+                    issue_summary="Dane osobowe w opisie",
+                    final_response_text="Dane osobowe w odpowiedzi",
+                    is_positive=is_positive,
+                )
+                with patch(
+                    "learning_engine.get_current_user", new_callable=AsyncMock
+                ) as authenticate:
+                    with self.assertRaises(HTTPException) as error:
+                        await submit_analysis_feedback(payload, "Bearer token")
 
-        self.assertEqual(
-            anonymized,
-            "PESEL [PESEL], NIP [NIP], kod [KOD_POCZTOWY], dnia [DATA], [KWOTA]",
-        )
+                authenticate.assert_awaited_once_with("Bearer token")
+                self.assertEqual(error.exception.status_code, 503)
+                self.assertIn("tymczasowo niedostępne", error.exception.detail)
 
-    def test_normalize_document_category_matches_sender_name_to_canonical_category(self):
-        self.assertEqual(
-            normalize_document_category("Zakład Ubezpieczeń Społecznych - Oddział"),
-            "ZUS",
-        )
-        self.assertEqual(normalize_document_category("urząd skarbowy"), "US")
-
-    async def test_negative_feedback_is_not_saved(self):
+    async def test_feedback_requires_authentication(self):
         payload = FeedbackPayload(
-            document_category="Wezwanie",
+            document_category="ZUS",
             tone="formalny",
             issue_summary="Opis",
             final_response_text="Odpowiedź",
-            is_positive=False,
-        )
-
-        with (
-            patch("learning_engine.get_current_user", new_callable=AsyncMock),
-            patch("learning_engine.get_supabase_client") as get_client,
-        ):
-            result = await submit_analysis_feedback(payload, "Bearer token")
-
-        self.assertEqual(result, {"status": "noted_for_review"})
-        get_client.assert_not_called()
-
-    async def test_positive_feedback_saves_only_anonymized_text(self):
-        rpc = SimpleNamespace(execute=lambda: None)
-        rpc_call = lambda name, params: (
-            setattr(rpc, "name", name),
-            setattr(rpc, "params", params),
-            rpc,
-        )[-1]
-        client = SimpleNamespace(rpc=rpc_call)
-        payload = FeedbackPayload(
-            document_category="Zakład Ubezpieczeń Społecznych - Oddział",
-            tone="formalny",
-            issue_summary="PESEL 12345678901",
-            final_response_text="Żądanie 123,50 PLN",
             is_positive=True,
         )
-
-        with (
-            patch("learning_engine.get_current_user", new_callable=AsyncMock),
-            patch("learning_engine.get_supabase_client", return_value=client),
+        with patch(
+            "learning_engine.get_current_user",
+            new_callable=AsyncMock,
+            side_effect=HTTPException(status_code=401),
         ):
-            result = await submit_analysis_feedback(payload, "Bearer token")
+            with self.assertRaises(HTTPException) as error:
+                await submit_analysis_feedback(payload, None)
+        self.assertEqual(error.exception.status_code, 401)
 
-        self.assertEqual(result, {"status": "pattern_learned"})
-        self.assertEqual(rpc.name, "record_ai_learned_pattern_feedback")
-        self.assertEqual(rpc.params["p_document_category"], "ZUS")
-        self.assertEqual(rpc.params["p_anonymized_issue"], "PESEL [PESEL]")
-        self.assertEqual(rpc.params["p_winning_argument"], "Żądanie [KWOTA]")
+    async def test_analysis_uses_only_base_system_instruction(self):
+        upload = UploadFile(
+            filename="document.pdf",
+            file=BytesIO(b"pdf"),
+            headers=Headers({"content-type": "application/pdf"}),
+        )
+        result = SimpleNamespace(
+            projekt_pisma=SimpleNamespace(tresc_wlasciwa="Przykładowa treść")
+        )
+        client = MagicMock()
+        client.models.generate_content.return_value = SimpleNamespace(
+            text="{}", usage_metadata=None, model_version="test"
+        )
+        with (
+            patch.object(main, "client", client),
+            patch.object(main, "consume_quota", return_value={"allowed": True}),
+            patch.object(main.AnalizaKleroResponse, "model_validate_json", return_value=result),
+            patch.object(main, "log_business_event"),
+        ):
+            actual = await main.analyze_document(
+                file=upload,
+                tone="formalny",
+                dodatkowy_kontekst="",
+                user=SimpleNamespace(id="test-user"),
+            )
+
+        self.assertIs(actual, result)
+        config = client.models.generate_content.call_args.kwargs["config"]
+        self.assertEqual(config.system_instruction, main.SYSTEM_INSTRUCTION_KLERO)
 
 
 if __name__ == "__main__":
