@@ -24,6 +24,47 @@ class _Rpc:
 
 
 class BillingQuotaTests(unittest.IsolatedAsyncioTestCase):
+    async def test_delayed_stripe_docx_payment_grants_credit_only_after_success(self):
+        user_id = "00000000-0000-0000-0000-000000000001"
+        request = SimpleNamespace(body=AsyncMock(return_value=b"test"))
+        session = {
+            "id": "cs-test",
+            "client_reference_id": user_id,
+            "metadata": {"plan_type": "docx"},
+            "amount_total": 200,
+            "currency": "pln",
+        }
+        client = MagicMock()
+        client.rpc.return_value.execute.return_value = SimpleNamespace(data="applied")
+        with (
+            patch.object(billing, "STRIPE_WEBHOOK_SECRET", "test-secret"),
+            patch.object(billing.stripe.Webhook, "construct_event") as construct,
+            patch.object(billing, "get_supabase_client", return_value=client),
+            patch.object(billing, "log_business_event") as log_event,
+        ):
+            construct.return_value = {
+                "id": "evt-completed",
+                "type": "checkout.session.completed",
+                "data": {"object": {**session, "payment_status": "unpaid"}},
+            }
+            self.assertEqual(await billing.stripe_webhook(request, "signature"), {"status": "ok"})
+            client.rpc.assert_not_called()
+
+            construct.return_value = {
+                "id": "evt-paid",
+                "type": "checkout.session.async_payment_succeeded",
+                "data": {"object": {**session, "payment_status": "paid"}},
+            }
+            self.assertEqual(await billing.stripe_webhook(request, "signature"), {"status": "ok"})
+            client.rpc.assert_called_once_with(
+                "record_stripe_docx_purchase",
+                {"p_user_id": user_id, "p_session_id": "cs-test"},
+            )
+            client.rpc.return_value.execute.return_value = SimpleNamespace(data="duplicate")
+            self.assertEqual(await billing.stripe_webhook(request, "signature"), {"status": "ok"})
+            self.assertEqual(client.rpc.call_count, 2)
+            log_event.assert_called_once()
+
     def test_promotional_standard_subscription_renews_at_base_price(self):
         subscription = {
             "id": "sub-standard-12m",

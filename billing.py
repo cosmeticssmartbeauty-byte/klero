@@ -1904,7 +1904,10 @@ async def stripe_webhook(
     ):
         return {"status": "ok"}
 
-    if event["type"] == "checkout.session.completed" and _record_stripe_docx_purchase(event):
+    if event["type"] in {
+        "checkout.session.completed",
+        "checkout.session.async_payment_succeeded",
+    } and _record_stripe_docx_purchase(event):
         return {"status": "ok"}
 
     if event["type"] == "checkout.session.completed":
