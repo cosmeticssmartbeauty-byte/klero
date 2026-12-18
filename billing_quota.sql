@@ -36,6 +36,38 @@ CREATE TABLE IF NOT EXISTS public.revenuecat_docx_purchases (
     PRIMARY KEY (environment, store, transaction_id)
 );
 
+CREATE TABLE IF NOT EXISTS public.stripe_docx_purchases (
+    session_id TEXT PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES public.user_profiles(id) ON DELETE CASCADE,
+    payment_intent_id TEXT,
+    amount_total INT,
+    currency TEXT,
+    credit_granted BOOLEAN NOT NULL DEFAULT TRUE,
+    refund_tracking_ready BOOLEAN NOT NULL DEFAULT FALSE,
+    used_reservation_id UUID REFERENCES public.quota_reservations(id),
+    refunded_at TIMESTAMPTZ,
+    refund_event_id TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.stripe_docx_purchases
+ADD COLUMN IF NOT EXISTS payment_intent_id TEXT,
+ADD COLUMN IF NOT EXISTS amount_total INT,
+ADD COLUMN IF NOT EXISTS currency TEXT,
+ADD COLUMN IF NOT EXISTS credit_granted BOOLEAN NOT NULL DEFAULT TRUE,
+ADD COLUMN IF NOT EXISTS refund_tracking_ready BOOLEAN NOT NULL DEFAULT FALSE,
+ADD COLUMN IF NOT EXISTS used_reservation_id UUID REFERENCES public.quota_reservations(id),
+ADD COLUMN IF NOT EXISTS refunded_at TIMESTAMPTZ,
+ADD COLUMN IF NOT EXISTS refund_event_id TEXT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS stripe_docx_purchases_payment_intent_uidx
+ON public.stripe_docx_purchases(payment_intent_id)
+WHERE payment_intent_id IS NOT NULL;
+
+ALTER TABLE public.stripe_docx_purchases ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.stripe_docx_purchases FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE ON TABLE public.stripe_docx_purchases TO service_role;
+
 ALTER TABLE public.revenuecat_docx_purchases
 ADD COLUMN IF NOT EXISTS tracked_credit BOOLEAN NOT NULL DEFAULT FALSE,
 ADD COLUMN IF NOT EXISTS used_reservation_id UUID REFERENCES public.quota_reservations(id),
@@ -581,6 +613,11 @@ DECLARE
     v_used INT;
     v_available BIGINT;
     v_reservation_id UUID;
+    v_credit_source TEXT;
+    v_purchase_id TEXT;
+    v_environment TEXT;
+    v_store TEXT;
+    v_transaction_id TEXT;
 BEGIN
     IF p_action IS NULL OR p_action NOT IN ('analysis', 'docx') THEN
         RETURN jsonb_build_object(
@@ -840,9 +877,16 @@ BEGIN
 
     v_used := COALESCE(v_profile.docx_credits, 0);
 
-    SELECT count(*) INTO v_available FROM public.revenuecat_docx_purchases
-    WHERE user_id = p_user_id AND tracked_credit
-      AND used_reservation_id IS NULL AND refunded_at IS NULL;
+    SELECT count(*) INTO v_available
+    FROM (
+        SELECT 1 FROM public.revenuecat_docx_purchases
+        WHERE user_id = p_user_id AND tracked_credit
+          AND used_reservation_id IS NULL AND refunded_at IS NULL
+        UNION ALL
+        SELECT 1 FROM public.stripe_docx_purchases
+        WHERE user_id = p_user_id AND credit_granted AND refund_tracking_ready
+          AND used_reservation_id IS NULL AND refunded_at IS NULL
+    ) AS tracked_purchases;
     IF v_available > v_used THEN
         RETURN jsonb_build_object('allowed', FALSE, 'reason', 'docx_integrity_error');
     END IF;
@@ -862,16 +906,46 @@ BEGIN
     VALUES (p_user_id, p_action, 'free', v_period)
     RETURNING id INTO v_reservation_id;
 
-    UPDATE public.revenuecat_docx_purchases
-    SET used_reservation_id = v_reservation_id
-    WHERE (environment, store, transaction_id) = (
-        SELECT environment, store, transaction_id
+    SELECT source, purchase_id, environment, store, transaction_id
+    INTO v_credit_source, v_purchase_id, v_environment, v_store, v_transaction_id
+    FROM (
+        SELECT
+            'stripe'::TEXT AS source,
+            created_at,
+            session_id AS purchase_id,
+            NULL::TEXT AS environment,
+            NULL::TEXT AS store,
+            NULL::TEXT AS transaction_id
+        FROM public.stripe_docx_purchases
+        WHERE user_id = p_user_id AND credit_granted
+          AND refund_tracking_ready
+          AND used_reservation_id IS NULL AND refunded_at IS NULL
+        UNION ALL
+        SELECT
+            'revenuecat'::TEXT AS source,
+            created_at,
+            transaction_id AS purchase_id,
+            environment,
+            store,
+            transaction_id
         FROM public.revenuecat_docx_purchases
         WHERE user_id = p_user_id AND tracked_credit
           AND used_reservation_id IS NULL AND refunded_at IS NULL
-        ORDER BY created_at, environment, store, transaction_id
-        LIMIT 1
-    );
+    ) AS available_purchases
+    ORDER BY created_at, source, purchase_id
+    LIMIT 1;
+
+    IF v_credit_source = 'stripe' THEN
+        UPDATE public.stripe_docx_purchases
+        SET used_reservation_id = v_reservation_id
+        WHERE session_id = v_purchase_id;
+    ELSIF v_credit_source = 'revenuecat' THEN
+        UPDATE public.revenuecat_docx_purchases
+        SET used_reservation_id = v_reservation_id
+        WHERE environment = v_environment
+          AND store = v_store
+          AND transaction_id = v_transaction_id;
+    END IF;
 
     RETURN jsonb_build_object(
         'allowed', TRUE,
@@ -956,6 +1030,10 @@ BEGIN
     END IF;
 
     IF p_plan = 'free' AND p_action = 'docx' THEN
+        UPDATE public.stripe_docx_purchases
+        SET used_reservation_id = NULL
+        WHERE user_id = p_user_id AND refund_tracking_ready
+          AND used_reservation_id = p_reservation_id;
         UPDATE public.revenuecat_docx_purchases
         SET used_reservation_id = NULL
         WHERE user_id = p_user_id AND used_reservation_id = p_reservation_id;

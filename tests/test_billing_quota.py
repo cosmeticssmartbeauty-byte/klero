@@ -68,6 +68,7 @@ class BillingQuotaTests(unittest.IsolatedAsyncioTestCase):
         session = {
             "id": "cs-test",
             "client_reference_id": user_id,
+            "payment_intent": "pi-test",
             "metadata": {"plan_type": "docx"},
             "amount_total": 200,
             "currency": "pln",
@@ -96,12 +97,180 @@ class BillingQuotaTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await billing.stripe_webhook(request, "signature"), {"status": "ok"})
             client.rpc.assert_called_once_with(
                 "record_stripe_docx_purchase",
-                {"p_user_id": user_id, "p_session_id": "cs-test"},
+                {
+                    "p_user_id": user_id,
+                    "p_session_id": "cs-test",
+                    "p_payment_intent_id": "pi-test",
+                    "p_amount_total": 200,
+                    "p_currency": "pln",
+                },
             )
             client.rpc.return_value.execute.return_value = SimpleNamespace(data="duplicate")
             self.assertEqual(await billing.stripe_webhook(request, "signature"), {"status": "ok"})
             self.assertEqual(client.rpc.call_count, 2)
             log_event.assert_called_once()
+
+    async def test_stripe_refund_webhook_uses_dedicated_reconciliation_rpc(self):
+        event = {
+            "id": "evt-refund",
+            "type": "refund.updated",
+            "created": 1_800_000_000,
+            "livemode": False,
+            "data": {"object": {
+                "id": "re-test",
+                "payment_intent": "pi-test",
+                "charge": "ch-test",
+                "amount": 200,
+                "currency": "pln",
+                "status": "succeeded",
+            }},
+        }
+        request = SimpleNamespace(body=AsyncMock(return_value=b"test"))
+        rpc = MagicMock()
+        rpc.execute.return_value = SimpleNamespace(data="applied")
+        client = MagicMock()
+        client.rpc.return_value = rpc
+        with (
+            patch.object(billing, "STRIPE_WEBHOOK_SECRET", "test-secret"),
+            patch.dict(os.environ, {"STRIPE_DOCX_REFUNDS_ENABLED": "true"}),
+            patch.object(billing.stripe.Webhook, "construct_event", return_value=event),
+            patch.object(billing, "get_supabase_client", return_value=client),
+        ):
+            result = await billing.stripe_webhook(request, "signature")
+        self.assertEqual(result, {"status": "ok"})
+        self.assertEqual(client.rpc.call_args.args[0], "reconcile_stripe_docx_refund")
+        self.assertEqual(
+            client.rpc.call_args.args[1],
+            {
+                "p_event_id": "evt-refund",
+                "p_event_type": "refund.updated",
+                "p_refund_id": "re-test",
+                "p_payment_intent_id": "pi-test",
+                "p_charge_id": "ch-test",
+                "p_amount": 200,
+                "p_currency": "pln",
+                "p_status": "succeeded",
+                "p_event_created": 1_800_000_000,
+                "p_details": {
+                    "refund_id": "re-test",
+                    "payment_intent_id": "pi-test",
+                    "charge_id": "ch-test",
+                    "amount": 200,
+                    "currency": "pln",
+                    "status": "succeeded",
+                    "event_created": 1_800_000_000,
+                    "livemode": False,
+                },
+            },
+        )
+
+    async def test_paid_stripe_docx_without_payment_intent_is_queued_not_credited(self):
+        user_id = "00000000-0000-0000-0000-000000000001"
+        event = {
+            "id": "evt-paid-without-intent",
+            "type": "checkout.session.completed",
+            "data": {"object": {
+                "id": "cs-test",
+                "client_reference_id": user_id,
+                "payment_status": "paid",
+                "amount_total": 200,
+                "currency": "pln",
+                "metadata": {"plan_type": "docx"},
+            }},
+        }
+        request = SimpleNamespace(body=AsyncMock(return_value=b"test"))
+        rpc = MagicMock()
+        rpc.execute.return_value = SimpleNamespace(data="queued")
+        client = MagicMock()
+        client.rpc.return_value = rpc
+        with (
+            patch.object(billing, "STRIPE_WEBHOOK_SECRET", "test-secret"),
+            patch.object(billing.stripe.Webhook, "construct_event", return_value=event),
+            patch.object(billing, "get_supabase_client", return_value=client),
+        ):
+            result = await billing.stripe_webhook(request, "signature")
+        self.assertEqual(result, {"status": "ok"})
+        self.assertEqual(
+            client.rpc.call_args.args,
+            (
+                "queue_stripe_docx_reconciliation",
+                {
+                    "p_event_id": "evt-paid-without-intent",
+                    "p_event_type": "checkout.session.completed",
+                    "p_details": {
+                        "reason": "missing_or_invalid_purchase_fields",
+                        "session_id": "cs-test",
+                        "user_id": user_id,
+                        "payment_intent_id": None,
+                        "amount_total": 200,
+                        "currency": "pln",
+                    },
+                },
+            ),
+        )
+
+    async def test_stripe_refund_webhook_fails_closed_when_disabled(self):
+        event = {
+            "id": "evt-refund",
+            "type": "refund.updated",
+            "data": {"object": {"id": "re-test"}},
+        }
+        request = SimpleNamespace(body=AsyncMock(return_value=b"test"))
+        with (
+            patch.object(billing, "STRIPE_WEBHOOK_SECRET", "test-secret"),
+            patch.dict(os.environ, {"STRIPE_DOCX_REFUNDS_ENABLED": "false"}),
+            patch.object(billing.stripe.Webhook, "construct_event", return_value=event),
+            patch.object(billing, "get_supabase_client") as database,
+            self.assertRaises(HTTPException) as error,
+        ):
+            await billing.stripe_webhook(request, "signature")
+        self.assertEqual(error.exception.status_code, 503)
+        database.assert_not_called()
+
+    async def test_stripe_manual_refund_case_is_acknowledged_after_queueing(self):
+        event = {
+            "id": "evt-partial-refund",
+            "type": "refund.updated",
+            "created": 1_800_000_001,
+            "livemode": False,
+            "data": {"object": {
+                "id": "re-partial",
+                "payment_intent": "pi-test",
+                "charge": "ch-test",
+                "amount": 100,
+                "currency": "pln",
+                "status": "succeeded",
+            }},
+        }
+        request = SimpleNamespace(body=AsyncMock(return_value=b"test"))
+        rpc = MagicMock()
+        rpc.execute.return_value = SimpleNamespace(data="manual")
+        client = MagicMock()
+        client.rpc.return_value = rpc
+        with (
+            patch.object(billing, "STRIPE_WEBHOOK_SECRET", "test-secret"),
+            patch.dict(os.environ, {"STRIPE_DOCX_REFUNDS_ENABLED": "true"}),
+            patch.object(billing.stripe.Webhook, "construct_event", return_value=event),
+            patch.object(billing, "get_supabase_client", return_value=client),
+        ):
+            result = await billing.stripe_webhook(request, "signature")
+        self.assertEqual(result, {"status": "ok"})
+        self.assertEqual(client.rpc.call_args.args[0], "reconcile_stripe_docx_refund")
+
+    async def test_stripe_docx_checkout_stays_disabled_until_sandbox_verified(self):
+        user = SimpleNamespace(id="00000000-0000-0000-0000-000000000001")
+        with (
+            patch.object(billing, "get_current_user", new_callable=AsyncMock, return_value=user),
+            patch.dict(os.environ, {"STRIPE_DOCX_PURCHASE_ENABLED": "false"}),
+            patch.object(billing.stripe.checkout.Session, "create") as create_session,
+            self.assertRaises(HTTPException) as error,
+        ):
+            await billing.create_web_checkout(
+                billing.WebCheckoutRequest(product="docx_single"),
+                "Bearer test-token",
+            )
+        self.assertEqual(error.exception.status_code, 503)
+        create_session.assert_not_called()
 
     def test_promotional_standard_subscription_renews_at_base_price(self):
         subscription = {

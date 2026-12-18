@@ -23,6 +23,11 @@ SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SECRET_KEY") or os.getenv(
 )
 REVENUECAT_SECRET = os.getenv("REVENUECAT_WEBHOOK_SECRET", "")
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "")
+STRIPE_DOCX_REFUND_EVENTS = {
+    "refund.created",
+    "refund.updated",
+    "refund.failed",
+}
 STRIPE_ENTERPRISE_PRICE_ID = os.getenv("STRIPE_ENTERPRISE_PRICE_ID", "")
 ADMIN_STATS_SECRET = os.getenv("ADMIN_STATS_SECRET", "").strip()
 BILLING_RECONCILIATION_ADMIN_SECRET = os.getenv(
@@ -418,6 +423,35 @@ def _queue_stripe_enterprise_reconciliation(event: dict[str, Any]) -> bool:
             status_code=503, detail="Nie udało się zapisać zdarzenia Stripe."
         )
     return result.data == "resolved"
+
+
+def _queue_stripe_docx_reconciliation(
+    event_id: str,
+    event_type: str,
+    details: dict[str, Any],
+) -> bool:
+    try:
+        result = get_supabase_client().rpc(
+            "queue_stripe_docx_reconciliation",
+            {
+                "p_event_id": event_id,
+                "p_event_type": event_type,
+                "p_details": details,
+            },
+        ).execute()
+    except (APIError, httpx.HTTPError) as exc:
+        logger.error("Could not persist Stripe DOCX reconciliation event.")
+        raise HTTPException(
+            status_code=503, detail="Nie udało się zapisać zdarzenia Stripe."
+        ) from exc
+    if not isinstance(result.data, str) or result.data not in {
+        "queued", "duplicate", "resolved"
+    }:
+        logger.error("Stripe DOCX reconciliation event was rejected.")
+        raise HTTPException(
+            status_code=503, detail="Nie udało się zapisać zdarzenia Stripe."
+        )
+    return True
 
 
 def _stripe_subscription_period_end(subscription: dict[str, Any]) -> float | None:
@@ -979,6 +1013,90 @@ async def list_pending_stripe_enterprise(
     }
 
 
+@billing_router.get("/admin/reconciliation/stripe-docx-refunds")
+async def list_pending_stripe_docx_refunds(
+    response: Response,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    x_billing_admin_key: str | None = Header(default=None, alias="x-billing-admin-key"),
+):
+    """List unresolved Stripe refunds and DOCX purchase cases."""
+    response.headers["Cache-Control"] = "no-store"
+    _require_billing_admin_key(x_billing_admin_key)
+
+    try:
+        result = (
+            get_supabase_client()
+            .table("stripe_docx_reconciliation_queue")
+            .select("event_id,event_type,created_at,details")
+            .is_("resolved_at", "null")
+            .order("created_at")
+            .order("event_id")
+            .range(offset, offset + limit)
+            .execute()
+        )
+    except (APIError, httpx.HTTPError) as exc:
+        logger.error("Could not load Stripe DOCX refunds awaiting reconciliation.")
+        raise HTTPException(
+            status_code=503, detail="Nie udało się pobrać nierozliczonych zwrotów Stripe."
+        ) from exc
+    if not isinstance(result.data, list):
+        raise HTTPException(
+            status_code=503, detail="Nieprawidłowa odpowiedź listy zwrotów Stripe."
+        )
+    return {
+        "items": result.data[:limit],
+        "offset": offset,
+        "limit": limit,
+        "has_more": len(result.data) > limit,
+    }
+
+
+@billing_router.post(
+    "/admin/reconciliation/stripe-docx-refunds/{event_id}/resolve"
+)
+async def resolve_stripe_docx_reconciliation_without_balance_change(
+    event_id: str,
+    payload: DocxReconciliationResolution,
+    response: Response,
+    x_billing_admin_key: str | None = Header(default=None, alias="x-billing-admin-key"),
+):
+    """Close a reviewed Stripe refund case without changing the credit balance."""
+    response.headers["Cache-Control"] = "no-store"
+    _require_billing_admin_key(x_billing_admin_key)
+
+    operator = payload.operator.strip()
+    note = payload.note.strip()
+    if len(operator) < 2 or len(note) < 10:
+        raise HTTPException(status_code=422, detail="Podaj operatora i uzasadnienie zamknięcia.")
+
+    try:
+        result = get_supabase_client().rpc(
+            "resolve_stripe_docx_reconciliation_without_balance_change",
+            {
+                "p_event_id": event_id,
+                "p_operator": operator,
+                "p_note": note,
+            },
+        ).execute()
+    except (APIError, httpx.HTTPError) as exc:
+        logger.error("Could not manually resolve Stripe DOCX refund event.")
+        raise HTTPException(
+            status_code=503, detail="Nie udało się zamknąć sprawy zwrotu Stripe."
+        ) from exc
+
+    if result.data == "resolved":
+        return {"status": "resolved", "balance_changed": False}
+    if result.data == "already_resolved":
+        raise HTTPException(status_code=409, detail="Sprawa została już zamknięta.")
+    if result.data == "not_found":
+        raise HTTPException(status_code=404, detail="Nie znaleziono sprawy.")
+    if result.data == "invalid":
+        raise HTTPException(status_code=400, detail="Nieprawidłowe dane sprawy.")
+    logger.error("Stripe DOCX reconciliation resolution was rejected: %s", result.data)
+    raise HTTPException(status_code=503, detail="Nie udało się zamknąć sprawy.")
+
+
 @billing_router.post("/admin/reconciliation/docx-refunds/{event_id}/resolve")
 async def resolve_docx_reconciliation_without_balance_change(
     event_id: str,
@@ -1445,6 +1563,11 @@ async def create_web_checkout(
 ):
     """Create a Stripe Checkout session for web purchases (Standard or one DOCX)."""
     user = await get_current_user(authorization)
+    if (
+        body.product == "docx_single"
+        and os.getenv("STRIPE_DOCX_PURCHASE_ENABLED", "").lower() != "true"
+    ):
+        raise HTTPException(status_code=503, detail="Zakup DOCX jest wyłączony.")
     if not os.getenv("STRIPE_SECRET_KEY"):
         raise HTTPException(status_code=503, detail="Płatności Stripe nie są skonfigurowane.")
 
@@ -1494,6 +1617,9 @@ async def create_web_checkout(
                 }
             ],
             "metadata": {"plan_type": "docx", "user_id": user.id},
+            "payment_intent_data": {
+                "metadata": {"plan_type": "docx", "user_id": user.id}
+            },
         }
     else:
         price, months, promo_only = WEB_STANDARD_PLANS[body.product]
@@ -1652,18 +1778,60 @@ def _record_stripe_docx_purchase(event: dict[str, Any]) -> bool:
         return True
     user_id = _required_user_uuid(session.get("client_reference_id"))
     session_id = session.get("id")
-    if not user_id or not isinstance(session_id, str):
-        raise HTTPException(status_code=503, detail="Zdarzenie Stripe wymaga wyjaśnienia.")
+    payment_intent = session.get("payment_intent")
+    payment_intent_id = (
+        payment_intent.get("id")
+        if hasattr(payment_intent, "get")
+        else payment_intent
+    )
+    amount_total = session.get("amount_total")
+    currency = session.get("currency")
+    if (
+        not user_id
+        or not isinstance(session_id, str)
+        or not isinstance(payment_intent_id, str)
+        or not payment_intent_id
+        or isinstance(amount_total, bool)
+        or not isinstance(amount_total, int)
+        or amount_total != WEB_DOCX_PRICE_GROSZE
+        or currency != "pln"
+    ):
+        _queue_stripe_docx_reconciliation(
+            _required_event_id(event.get("id")),
+            event.get("type", ""),
+            {
+                "reason": "missing_or_invalid_purchase_fields",
+                "session_id": session_id if isinstance(session_id, str) else None,
+                "user_id": user_id,
+                "payment_intent_id": (
+                    payment_intent_id if isinstance(payment_intent_id, str) else None
+                ),
+                "amount_total": amount_total if isinstance(amount_total, int) else None,
+                "currency": currency if isinstance(currency, str) else None,
+            },
+        )
+        logger.warning("Stripe DOCX purchase requires manual reconciliation.")
+        return True
     try:
         result = get_supabase_client().rpc(
             "record_stripe_docx_purchase",
-            {"p_user_id": user_id, "p_session_id": session_id},
+            {
+                "p_user_id": user_id,
+                "p_session_id": session_id,
+                "p_payment_intent_id": payment_intent_id,
+                "p_amount_total": amount_total,
+                "p_currency": currency,
+            },
         ).execute()
     except (APIError, httpx.HTTPError) as exc:
         raise HTTPException(status_code=503, detail="Nie udało się zapisać zakupu DOCX.") from exc
-    if result.data not in {"applied", "duplicate"}:
+    if not isinstance(result.data, str) or result.data not in {
+        "applied", "duplicate", "refunded", "pending_reconciliation"
+    }:
         logger.error("Stripe DOCX purchase was rejected: %s", result.data)
         raise HTTPException(status_code=503, detail="Nie udało się zapisać zakupu DOCX.")
+    if result.data == "pending_reconciliation":
+        logger.warning("Stripe DOCX purchase requires manual reconciliation.")
     if result.data == "applied":
         log_business_event(
             event_name="purchase_completed",
@@ -1673,6 +1841,74 @@ def _record_stripe_docx_purchase(event: dict[str, Any]) -> bool:
             source_key=f"stripe:{_required_event_id(event.get('id'))}",
             is_recurring=False,
         )
+    return True
+
+
+def _reconcile_stripe_docx_refund(event: dict[str, Any]) -> bool:
+    event_type = event.get("type")
+    refund = event.get("data", {}).get("object", {})
+    if not hasattr(refund, "get"):
+        raise HTTPException(status_code=400, detail="Nieprawidłowe zdarzenie zwrotu Stripe.")
+
+    payment_intent = refund.get("payment_intent")
+    payment_intent_id = (
+        payment_intent.get("id")
+        if hasattr(payment_intent, "get")
+        else payment_intent
+    )
+    charge = refund.get("charge")
+    charge_id = charge.get("id") if hasattr(charge, "get") else charge
+    amount = refund.get("amount")
+    currency = refund.get("currency")
+    status = refund.get("status")
+    event_id = _required_event_id(event.get("id"))
+    event_created = event.get("created")
+    if isinstance(event_created, bool) or not isinstance(event_created, int):
+        event_created = None
+
+    details = {
+        "refund_id": refund.get("id") if isinstance(refund.get("id"), str) else None,
+        "payment_intent_id": (
+            payment_intent_id if isinstance(payment_intent_id, str) else None
+        ),
+        "charge_id": charge_id if isinstance(charge_id, str) else None,
+        "amount": amount if isinstance(amount, int) and not isinstance(amount, bool) else None,
+        "currency": currency if isinstance(currency, str) else None,
+        "status": status if isinstance(status, str) else None,
+        "event_created": event_created,
+        "livemode": event.get("livemode") if isinstance(event.get("livemode"), bool) else None,
+    }
+
+    try:
+        result = get_supabase_client().rpc(
+            "reconcile_stripe_docx_refund",
+            {
+                "p_event_id": event_id,
+                "p_event_type": event_type,
+                "p_refund_id": details["refund_id"],
+                "p_payment_intent_id": details["payment_intent_id"],
+                "p_charge_id": details["charge_id"],
+                "p_amount": details["amount"],
+                "p_currency": details["currency"],
+                "p_status": details["status"],
+                "p_event_created": details["event_created"],
+                "p_details": details,
+            },
+        ).execute()
+    except (APIError, httpx.HTTPError) as exc:
+        logger.error("Could not reconcile Stripe refund event.")
+        raise HTTPException(
+            status_code=503, detail="Nie udało się rozliczyć zwrotu Stripe."
+        ) from exc
+    if not isinstance(result.data, str) or result.data not in {
+        "applied", "restored", "duplicate", "pending", "manual", "resolved"
+    }:
+        logger.error("Stripe refund reconciliation was rejected: %s", result.data)
+        raise HTTPException(
+            status_code=503, detail="Nie udało się rozliczyć zwrotu Stripe."
+        )
+    if result.data == "manual":
+        logger.warning("Stripe refund requires manual reconciliation.")
     return True
 
 
@@ -1892,6 +2128,15 @@ async def stripe_webhook(
             status_code=400,
             detail="Nieprawidłowy podpis webhooka Stripe.",
         ) from exc
+
+    if event.get("type") in STRIPE_DOCX_REFUND_EVENTS:
+        if os.getenv("STRIPE_DOCX_REFUNDS_ENABLED", "").lower() != "true":
+            raise HTTPException(
+                status_code=503,
+                detail="Obsługa zwrotów DOCX w Stripe jest wyłączona.",
+            )
+        _reconcile_stripe_docx_refund(event)
+        return {"status": "ok"}
 
     if event["type"] in {
         "checkout.session.completed",
