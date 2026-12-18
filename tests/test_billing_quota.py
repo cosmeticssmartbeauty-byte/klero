@@ -1,7 +1,7 @@
 import io
 import os
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -24,6 +24,44 @@ class _Rpc:
 
 
 class BillingQuotaTests(unittest.IsolatedAsyncioTestCase):
+    def test_stripe_standard_cancel_and_renewal_follow_paid_period(self):
+        user_id = "00000000-0000-0000-0000-000000000001"
+        now = datetime.now(timezone.utc)
+        cases = [
+            ("active", True, now + timedelta(days=10), "std_1m"),
+            ("active", False, now + timedelta(days=40), "std_1m"),
+            ("canceled", False, now + timedelta(days=10), "std_1m"),
+            ("canceled", False, now - timedelta(days=1), "free"),
+        ]
+        event = {
+            "type": "customer.subscription.updated",
+            "data": {"object": {"id": "sub-test", "metadata": {"plan_type": "standard"}}},
+        }
+        for status, cancel_at_period_end, period_end, expected_plan in cases:
+            with self.subTest(status=status, period_end=period_end):
+                subscription = {
+                    "status": status,
+                    "cancel_at_period_end": cancel_at_period_end,
+                    "current_period_end": period_end.timestamp(),
+                    "metadata": {"user_id": user_id, "plan_code": "std_1m"},
+                    "customer": "cus-test",
+                }
+                rpc = MagicMock()
+                rpc.execute.return_value = SimpleNamespace(data="updated")
+                client = MagicMock()
+                client.rpc.return_value = rpc
+                with (
+                    patch.object(billing.stripe.Subscription, "retrieve", return_value=subscription),
+                    patch.object(billing, "get_supabase_client", return_value=client),
+                ):
+                    self.assertTrue(billing._sync_stripe_standard_subscription(event))
+                params = client.rpc.call_args.args[1]
+                self.assertEqual(params["p_plan"], expected_plan)
+                self.assertEqual(
+                    params["p_expires_at"],
+                    None if expected_plan == "free" else period_end.isoformat(),
+                )
+
     async def test_delayed_stripe_docx_payment_grants_credit_only_after_success(self):
         user_id = "00000000-0000-0000-0000-000000000001"
         request = SimpleNamespace(body=AsyncMock(return_value=b"test"))
