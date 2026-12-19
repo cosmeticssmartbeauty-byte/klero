@@ -168,27 +168,10 @@ def check_and_consume_credit(user_id: str) -> bool:
     return result.data is True
 
 
-def consume_quota(user_id: str, action: Literal["analysis", "docx"]) -> dict[str, Any]:
-    """Atomically reserve quota for an analysis or DOCX download."""
-    try:
-        result = (
-            get_supabase_client()
-            .rpc(
-                "consume_quota",
-                {
-                    "p_user_id": user_id,
-                    "p_action": action,
-                },
-            )
-            .execute()
-        )
-    except (APIError, httpx.HTTPError) as exc:
-        raise HTTPException(
-            status_code=503,
-            detail="Nie udało się sprawdzić limitu.",
-        ) from exc
-
-    payload = result.data
+def _validate_quota_result(
+    payload: Any,
+    action: Literal["analysis", "docx"],
+) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise HTTPException(
             status_code=500,
@@ -242,6 +225,46 @@ def consume_quota(user_id: str, action: Literal["analysis", "docx"]) -> dict[str
     )
 
 
+def consume_quota(user_id: str, action: Literal["analysis", "docx"]) -> dict[str, Any]:
+    """Atomically reserve quota for an analysis or DOCX download."""
+    try:
+        result = (
+            get_supabase_client()
+            .rpc(
+                "consume_quota",
+                {
+                    "p_user_id": user_id,
+                    "p_action": action,
+                },
+            )
+            .execute()
+        )
+    except (APIError, httpx.HTTPError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Nie udało się sprawdzić limitu.",
+        ) from exc
+
+    return _validate_quota_result(result.data, action)
+
+
+def reserve_docx_draft(user_id: str) -> dict[str, Any]:
+    """Reserve one DOCX entitlement for a draft, expiring after 60 minutes."""
+    try:
+        result = (
+            get_supabase_client()
+            .rpc("reserve_docx_draft", {"p_user_id": user_id})
+            .execute()
+        )
+    except (APIError, httpx.HTTPError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Nie udało się zarezerwować limitu DOCX.",
+        ) from exc
+
+    return _validate_quota_result(result.data, "docx")
+
+
 def release_quota(
     user_id: str,
     action: Literal["analysis", "docx"],
@@ -281,6 +304,45 @@ def release_quota(
         logger.error("Quota release returned an invalid response for user %s.", user_id)
         return False
     return True
+
+
+def complete_docx_reservation(user_id: str, reservation_id: str) -> None:
+    """Finalize a pending DOCX draft reservation after successful export."""
+    try:
+        result = (
+            get_supabase_client()
+            .rpc(
+                "complete_docx_reservation",
+                {
+                    "p_user_id": user_id,
+                    "p_reservation_id": reservation_id,
+                },
+            )
+            .execute()
+        )
+    except (APIError, httpx.HTTPError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Nie udało się potwierdzić pobrania DOCX.",
+        ) from exc
+
+    payload = result.data
+    if isinstance(payload, dict) and payload.get("completed") is True:
+        return
+    if isinstance(payload, dict) and payload.get("reason") == "expired":
+        raise HTTPException(
+            status_code=409,
+            detail="DOCX_RESERVATION_EXPIRED",
+        )
+    if isinstance(payload, dict) and payload.get("reason") == "already_completed":
+        raise HTTPException(
+            status_code=409,
+            detail="DOCX_RESERVATION_ALREADY_USED",
+        )
+    raise HTTPException(
+        status_code=409,
+        detail="DOCX_RESERVATION_INVALID",
+    )
 
 
 def _apply_billing_event(

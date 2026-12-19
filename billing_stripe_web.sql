@@ -481,6 +481,7 @@ BEGIN
         RETURN 'manual';
     END IF;
 
+    PERFORM public.release_expired_docx_draft_reservations(v_purchase.user_id);
     SELECT * INTO v_purchase
     FROM public.stripe_docx_purchases
     WHERE payment_intent_id = p_payment_intent_id

@@ -549,6 +549,53 @@ class BillingQuotaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rpc.params["p_action"], "analysis")
         self.assertEqual(result["remaining"], 9)
 
+    def test_reserve_docx_draft_uses_dedicated_rpc(self):
+        rpc = _Rpc({
+            "allowed": True,
+            "plan": "standard",
+            "period": "2026-12-01",
+            "reservation_id": "00000000-0000-0000-0000-000000000002",
+            "expires_at": "2026-12-01T01:00:00+00:00",
+        })
+        client = SimpleNamespace(
+            rpc=lambda name, params: (
+                setattr(rpc, "name", name),
+                setattr(rpc, "params", params),
+                rpc,
+            )[2]
+        )
+
+        with patch.object(billing, "get_supabase_client", return_value=client):
+            result = billing.reserve_docx_draft(
+                "00000000-0000-0000-0000-000000000001"
+            )
+
+        self.assertEqual(rpc.name, "reserve_docx_draft")
+        self.assertEqual(
+            rpc.params,
+            {"p_user_id": "00000000-0000-0000-0000-000000000001"},
+        )
+        self.assertEqual(result["reservation_id"], rpc.data["reservation_id"])
+
+    def test_complete_docx_reservation_maps_expiry(self):
+        client = SimpleNamespace(
+            rpc=lambda _name, _params: _Rpc({
+                "completed": False,
+                "reason": "expired",
+            })
+        )
+        with (
+            patch.object(billing, "get_supabase_client", return_value=client),
+            self.assertRaises(HTTPException) as error,
+        ):
+            billing.complete_docx_reservation(
+                "00000000-0000-0000-0000-000000000001",
+                "00000000-0000-0000-0000-000000000002",
+            )
+
+        self.assertEqual(error.exception.status_code, 409)
+        self.assertEqual(error.exception.detail, "DOCX_RESERVATION_EXPIRED")
+
     def test_consume_quota_maps_exhausted_limit_to_payment_error(self):
         rpc = _Rpc({"allowed": False, "reason": "quota_exceeded"})
         client = SimpleNamespace(rpc=lambda _name, _params: rpc)
@@ -616,6 +663,16 @@ class BillingQuotaTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("64,99 zł" in html, active)
             self.assertEqual("104,99 zł" in html, active)
             self.assertEqual("149,99 zł" in html, active)
+
+    async def test_test_panel_requests_full_draft_separately(self):
+        html = await main.test_ui()
+        analysis_flow = html.split(
+            "document.getElementById('generateDraftBtn').addEventListener",
+            1,
+        )[0]
+
+        self.assertIn("fetch('/api/v1/generate-draft'", html)
+        self.assertNotIn("data.projekt_pisma", analysis_flow)
 
     async def test_promo_status_keeps_legacy_and_standard_promotions_separate(self):
         profile = MagicMock()
@@ -1230,6 +1287,221 @@ class BillingQuotaTests(unittest.IsolatedAsyncioTestCase):
             plan="free",
             period="2026-12-01",
             reservation_id="00000000-0000-0000-0000-000000000002",
+        )
+
+    async def test_analysis_response_contains_summary_without_draft(self):
+        upload = UploadFile(
+            filename="document.pdf",
+            file=io.BytesIO(b"pdf"),
+            headers=Headers({"content-type": "application/pdf"}),
+        )
+        response = SimpleNamespace(
+            text=(
+                '{"metadane":{"nadawca":"Urząd","sygnatura":"ABC",'
+                '"data_pisma":"Nieczytelna","rodzaj_pisma":"Wezwanie",'
+                '"pilnosc":"ŚREDNIA"},"terminy_i_ryzyka":'
+                '{"termin_odpowiedzi":"14 dni od doręczenia",'
+                '"rygor_prawomocnosci_lub_kary":"Brak reakcji może mieć skutki."},'
+                '"tlumaczenie_na_ludzki":{"sedno_sprawy":"Opis sprawy.",'
+                '"co_musisz_zrobic_teraz":"Sprawdź datę doręczenia."},'
+                '"audyt_bledow_i_hakow":[],"rekomendowana_strategia":'
+                '{"wybrany_kierunek":"Uzupełnij dane",'
+                '"uzasadnienie_strategii":"Brakuje informacji."}}'
+            ),
+            usage_metadata=None,
+            model_version="test-model",
+        )
+        client = SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content=MagicMock(return_value=response)
+            )
+        )
+        reservation = {
+            "plan": "free",
+            "period": "2026-12-01",
+            "reservation_id": "00000000-0000-0000-0000-000000000002",
+        }
+
+        with (
+            patch.object(main, "consume_quota", return_value=reservation),
+            patch.object(main, "client", client),
+            patch.object(main, "log_business_event"),
+        ):
+            result = await main.analyze_document(
+                file=upload,
+                tone="formalny",
+                dodatkowy_kontekst="",
+                user=SimpleNamespace(
+                    id="00000000-0000-0000-0000-000000000001"
+                ),
+            )
+
+        self.assertNotIn("projekt_pisma", result.model_dump())
+        self.assertNotIn("projekt_pisma", response.text)
+
+    async def test_draft_generation_holds_docx_reservation_until_export(self):
+        upload = UploadFile(
+            filename="document.pdf",
+            file=io.BytesIO(b"pdf"),
+            headers=Headers({"content-type": "application/pdf"}),
+        )
+        response = SimpleNamespace(
+            text=(
+                '{"tytul_pisma":"Pismo","miejscowosc_i_data":"[MIEJSCOWOŚĆ], '
+                'dnia [DATA] r.","nadawca_dane":"[DANE NADAWCY]",'
+                '"adresat_dane":"Urząd","znak_sprawy":"ABC",'
+                '"tresc_wlasciwa":"Treść projektu",'
+                '"brakujace_informacje_do_uzupelnienia":[]}'
+            ),
+            usage_metadata=None,
+            model_version="test-model",
+        )
+        reservation = {
+            "plan": "free",
+            "period": "2026-12-01",
+            "reservation_id": "00000000-0000-0000-0000-000000000002",
+        }
+        calls = []
+        client = SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content=MagicMock(
+                    side_effect=lambda **_: (
+                        calls.append("generate"),
+                        response,
+                    )[1]
+                )
+            )
+        )
+
+        with (
+            patch.object(
+                main,
+                "reserve_docx_draft",
+                side_effect=lambda user_id: calls.append("reserve") or reservation,
+            ) as reserve,
+            patch.object(main, "release_quota", return_value=True) as release,
+            patch.object(main, "client", client),
+            patch.object(main, "log_business_event"),
+        ):
+            result = await main.generate_draft(
+                file=upload,
+                tone="formalny",
+                dodatkowy_kontekst="",
+                user=SimpleNamespace(
+                    id="00000000-0000-0000-0000-000000000001"
+                ),
+            )
+
+        self.assertEqual(calls, ["reserve", "generate"])
+        reserve.assert_called_once_with("00000000-0000-0000-0000-000000000001")
+        release.assert_not_called()
+        self.assertEqual(result.projekt_pisma.tresc_wlasciwa, "Treść projektu")
+        self.assertEqual(
+            str(result.reservation_id),
+            "00000000-0000-0000-0000-000000000002",
+        )
+
+    async def test_draft_generation_does_not_call_ai_without_docx_entitlement(self):
+        upload = UploadFile(
+            filename="document.pdf",
+            file=io.BytesIO(b"pdf"),
+            headers=Headers({"content-type": "application/pdf"}),
+        )
+        generate_content = MagicMock()
+        client = SimpleNamespace(
+            models=SimpleNamespace(generate_content=generate_content)
+        )
+
+        with (
+            patch.object(
+                main,
+                "reserve_docx_draft",
+                side_effect=HTTPException(
+                    status_code=402,
+                    detail="DOCX_PAYMENT_REQUIRED",
+                ),
+            ),
+            patch.object(main, "client", client),
+        ):
+            with self.assertRaises(HTTPException) as error:
+                await main.generate_draft(
+                    file=upload,
+                    tone="formalny",
+                    dodatkowy_kontekst="",
+                    user=SimpleNamespace(
+                        id="00000000-0000-0000-0000-000000000001"
+                    ),
+                )
+
+        self.assertEqual(error.exception.status_code, 402)
+        generate_content.assert_not_called()
+
+    async def test_failed_draft_generation_releases_docx_reservation(self):
+        upload = UploadFile(
+            filename="document.pdf",
+            file=io.BytesIO(b"pdf"),
+            headers=Headers({"content-type": "application/pdf"}),
+        )
+        reservation = {
+            "plan": "standard",
+            "period": "2026-12-01",
+            "reservation_id": "00000000-0000-0000-0000-000000000002",
+        }
+
+        with (
+            patch.object(main, "reserve_docx_draft", return_value=reservation),
+            patch.object(main, "release_quota", return_value=True) as release,
+            patch.object(main, "client", None),
+            patch.object(main, "get_genai_client", side_effect=RuntimeError("test")),
+        ):
+            with self.assertRaises(HTTPException) as error:
+                await main.generate_draft(
+                    file=upload,
+                    tone="formalny",
+                    dodatkowy_kontekst="",
+                    user=SimpleNamespace(
+                        id="00000000-0000-0000-0000-000000000001"
+                    ),
+                )
+
+        self.assertEqual(error.exception.status_code, 502)
+        release.assert_called_once_with(
+            user_id="00000000-0000-0000-0000-000000000001",
+            action="docx",
+            plan="standard",
+            period="2026-12-01",
+            reservation_id="00000000-0000-0000-0000-000000000002",
+        )
+
+    async def test_reserved_docx_export_finalizes_without_consuming_again(self):
+        data = main.ExportDocxRequest(
+            miejscowosc_i_data="Warszawa",
+            nadawca_dane="Jan Kowalski",
+            adresat_dane="Urząd",
+            znak_sprawy="ABC",
+            tytul_pisma="Pismo",
+            tresc_wlasciwa="Treść",
+            reservation_id="00000000-0000-0000-0000-000000000002",
+        )
+        response = MagicMock()
+
+        with (
+            patch.object(main, "consume_quota") as consume,
+            patch.object(main, "_generate_docx_response", return_value=response),
+            patch.object(main, "complete_docx_reservation") as complete,
+        ):
+            result = await main.export_docx(
+                data=data,
+                user=SimpleNamespace(
+                    id="00000000-0000-0000-0000-000000000001"
+                ),
+            )
+
+        self.assertIs(result, response)
+        consume.assert_not_called()
+        complete.assert_called_once_with(
+            "00000000-0000-0000-0000-000000000001",
+            "00000000-0000-0000-0000-000000000002",
         )
 
 

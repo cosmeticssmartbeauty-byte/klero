@@ -4,7 +4,7 @@ import io
 import logging
 import math
 from typing import List, Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 from fastapi import Depends, FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, StreamingResponse
@@ -18,10 +18,12 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 
 from billing import (
     billing_router,
+    complete_docx_reservation,
     consume_quota,
     get_current_user,
     log_business_event,
     release_quota,
+    reserve_docx_draft,
     standard_promotion_active,
 )
 from learning_engine import learning_router
@@ -136,7 +138,6 @@ class AnalizaKleroResponse(BaseModel):
         description="Wykryte błędy formalne, brak podstawy prawnej, przerzucanie ciężaru dowodu lub niejasności nadawcy"
     )
     rekomendowana_strategia: RekomendowanaStrategia
-    projekt_pisma: ProjektPisma
 
 class ExportDocxRequest(BaseModel):
     miejscowosc_i_data: str
@@ -145,6 +146,19 @@ class ExportDocxRequest(BaseModel):
     znak_sprawy: str
     tytul_pisma: str
     tresc_wlasciwa: str
+    reservation_id: UUID | None = None
+
+
+class GenerateDraftResponse(BaseModel):
+    projekt_pisma: ProjektPisma
+    reservation_id: UUID | None = None
+
+
+_TONE_DESCRIPTIONS = {
+    "dyplomatyczny": "Ugodowy, uprzejmy, nastawiony na współpracę, rozłożenie na raty lub polubowne załatwienie sprawy.",
+    "formalny": "Zdecydowany, profesjonalny, rzeczowy, punktujący podstawy prawne bez zbędnej uprzejmości.",
+    "twardy_procesowy": "Bezkompromisowy, procesowy, twardo punktujący każde uchybienie organu/wierzyciela, wzywający do natychmiastowego umorzenia lub oddalenia roszczeń.",
+}
 
 
 def _optional_nonnegative_rate(variable_name: str) -> float | None:
@@ -208,7 +222,7 @@ def maskuj_dane_wrazliwe(tekst: str) -> str:
 
 SYSTEM_INSTRUCTION_KLERO = """
 Jesteś Klero Core – wyspecjalizowanym silnikiem analizy pism urzędowych, sądowych i windykacyjnych w Polsce.
-Twoim zadaniem jest przeanalizowanie przesłanego skanu/PDF dokumentu oraz dostarczenie rzetelnej, ostrożnej analizy i roboczego projektu pisma opartego na dostępnych faktach. Projekt nie jest gotowy do wysłania bez uzupełnienia braków i weryfikacji przez Użytkownika.
+Twoim zadaniem jest przeanalizowanie przesłanego skanu/PDF dokumentu oraz dostarczenie rzetelnej, ostrożnej analizy lub – gdy jest wymagany – roboczego projektu pisma opartego na dostępnych faktach. Projekt nie jest gotowy do wysłania bez uzupełnienia braków i weryfikacji przez Użytkownika.
 
 ZASADY METODOLOGII KLERO:
 1. ZERO URZĘDOWEGO BEŁKOTU W PODSUMOWANIU: Wyjaśnij wprost: kto pisze, czego żąda, ile jest czasu na reakcję i jakie są realne konsekwencje braku odpowiedzi.
@@ -245,15 +259,10 @@ async def analyze_document(
 
     reservation = consume_quota(str(user.id), "analysis")
 
-    opis_tonu = {
-        "dyplomatyczny": "Ugodowy, uprzejmy, nastawiony na współpracę, rozłożenie na raty lub polubowne załatwienie sprawy.",
-        "formalny": "Zdecydowany, profesjonalny, rzeczowy, punktujący podstawy prawne bez zbędnej uprzejmości.",
-        "twardy_procesowy": "Bezkompromisowy, procesowy, twardo punktujący każde uchybienie organu/wierzyciela, wzywający do natychmiastowego umorzenia lub oddalenia roszczeń."
-    }
-
     user_prompt = f"""
     Przeanalizuj załączony dokument urzędowy/prawny.
-    Wymagany styl projektu odpowiedzi: {tone.upper()} ({opis_tonu[tone]}).
+    Zwróć wyłącznie raport analityczny, bez projektu pisma.
+    Wymagany styl komunikacji: {tone.upper()} ({_TONE_DESCRIPTIONS[tone]}).
     Dodatkowe informacje od użytkownika: {dodatkowy_kontekst if dodatkowy_kontekst else "Brak dodatkowych uwag."}
     """
 
@@ -282,9 +291,6 @@ async def analyze_document(
 
         # Parsowanie odpowiedzi do modelu Pydantic
         wynik = AnalizaKleroResponse.model_validate_json(response.text)
-
-        # Zabezpieczenie RODO w wygenerowanej treści
-        wynik.projekt_pisma.tresc_wlasciwa = maskuj_dane_wrazliwe(wynik.projekt_pisma.tresc_wlasciwa)
 
         usage = getattr(response, "usage_metadata", None)
         prompt_tokens = getattr(usage, "prompt_token_count", None) if usage else None
@@ -323,6 +329,103 @@ async def analyze_document(
         raise HTTPException(
             status_code=502,
             detail="Usługa analizy dokumentów jest chwilowo niedostępna.",
+        ) from exc
+
+
+@app.post("/api/v1/generate-draft", response_model=GenerateDraftResponse)
+async def generate_draft(
+    file: UploadFile = File(...),
+    tone: Literal["dyplomatyczny", "formalny", "twardy_procesowy"] = Form("formalny"),
+    dodatkowy_kontekst: str = Form(""),
+    user=Depends(get_current_user),
+):
+    allowed_types = ["application/pdf", "image/jpeg", "image/png", "image/webp"]
+    if file.content_type not in allowed_types:
+        raise HTTPException(
+            status_code=400,
+            detail="Obsługiwane formaty: PDF, JPG, PNG, WEBP.",
+        )
+
+    file_bytes = await file.read()
+    if len(file_bytes) > 15 * 1024 * 1024:
+        raise HTTPException(
+            status_code=400,
+            detail="Plik jest za duży (maksymalnie 15 MB).",
+        )
+
+    reservation = reserve_docx_draft(str(user.id))
+    user_prompt = f"""
+    Na podstawie załączonego dokumentu przygotuj wyłącznie roboczy projekt pisma.
+    Wymagany styl: {tone.upper()} ({_TONE_DESCRIPTIONS[tone]}).
+    Dodatkowe informacje od użytkownika: {dodatkowy_kontekst if dodatkowy_kontekst else "Brak dodatkowych uwag."}
+    Nie dopisuj faktów, zarzutów ani żądań, których nie potwierdza dokument lub kontekst.
+    """
+
+    try:
+        global client
+        if client is None:
+            client = get_genai_client()
+
+        response = client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=[
+                types.Part.from_bytes(
+                    data=file_bytes,
+                    mime_type=file.content_type,
+                ),
+                user_prompt,
+            ],
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_INSTRUCTION_KLERO,
+                response_mime_type="application/json",
+                response_schema=ProjektPisma,
+                temperature=0.2,
+            ),
+        )
+        projekt = ProjektPisma.model_validate_json(response.text)
+        projekt.tresc_wlasciwa = maskuj_dane_wrazliwe(
+            projekt.tresc_wlasciwa
+        )
+
+        usage = getattr(response, "usage_metadata", None)
+        prompt_tokens = getattr(usage, "prompt_token_count", None) if usage else None
+        output_tokens = getattr(usage, "candidates_token_count", None) if usage else None
+        log_business_event(
+            event_name="draft_generated",
+            user_id=user.id,
+            api_cost_pln=_estimate_gemini_cost_pln(
+                prompt_tokens,
+                output_tokens,
+            ),
+            meta={
+                "model": getattr(response, "model_version", None)
+                or "gemini-3.5-flash-lite",
+                "prompt_tokens": prompt_tokens,
+                "output_tokens": output_tokens,
+            },
+            source_key=f"draft:{uuid4()}",
+        )
+        return GenerateDraftResponse(
+            projekt_pisma=projekt,
+            reservation_id=reservation.get("reservation_id"),
+        )
+    except HTTPException:
+        _release_quota_after_failure(
+            user_id=str(user.id),
+            action="docx",
+            reservation=reservation,
+        )
+        raise
+    except Exception as exc:
+        _release_quota_after_failure(
+            user_id=str(user.id),
+            action="docx",
+            reservation=reservation,
+        )
+        logger.exception("Błąd przetwarzania projektu pisma")
+        raise HTTPException(
+            status_code=502,
+            detail="Usługa generowania projektu pisma jest chwilowo niedostępna.",
         ) from exc
 
 
@@ -416,6 +519,24 @@ async def export_docx(
     data: ExportDocxRequest,
     user=Depends(get_current_user),
 ):
+    if data.reservation_id is not None:
+        try:
+            response = _generate_docx_response(data)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.exception("Błąd generowania pliku DOCX")
+            raise HTTPException(
+                status_code=502,
+                detail="Usługa eksportu DOCX jest chwilowo niedostępna.",
+            ) from exc
+
+        complete_docx_reservation(
+            str(user.id),
+            str(data.reservation_id),
+        )
+        return response
+
     reservation = consume_quota(str(user.id), "docx")
 
     try:
@@ -556,6 +677,11 @@ async def test_ui():
             </div>
 
             <div class="card">
+                <p>Pełny projekt jest dostępny po potwierdzeniu aktywnej subskrypcji lub dostępnego pobrania DOCX. Rezerwacja pobrania jest ważna przez 60 minut.</p>
+                <button type="button" id="generateDraftBtn">Wygeneruj pełny projekt pisma</button>
+            </div>
+
+            <div class="card" id="draftArea" style="display:none;">
                 <span class="screen-label">EKRAN 3</span>
                 <h3>Uzupełnij dane i wygeneruj plik Word (.docx)</h3>
                 <ul id="brakujaceDane" style="color:#b45309;"></ul>
@@ -589,6 +715,9 @@ async def test_ui():
         </div>
 
         <script>
+            let selectedDocument = null;
+            let draftReservationId = null;
+
             function authorizationHeaders() {
                 const token = document.getElementById('accessToken').value.trim();
                 if (!token) throw new Error('Podaj token dostępu użytkownika.');
@@ -601,9 +730,15 @@ async def test_ui():
                 const resultArea = document.getElementById('resultArea');
                 loader.style.display = 'block';
                 resultArea.style.display = 'none';
+                selectedDocument = document.getElementById('fileInput').files[0];
+                draftReservationId = null;
+                document.getElementById('draftArea').style.display = 'none';
+                document.getElementById('generateDraftBtn').style.display = 'block';
+                document.getElementById('downloadDocxBtn').disabled = false;
+                document.getElementById('downloadDocxBtn').innerText = 'Pobierz dokument Word (.docx)';
 
                 const formData = new FormData();
-                formData.append('file', document.getElementById('fileInput').files[0]);
+                formData.append('file', selectedDocument);
                 formData.append('tone', document.getElementById('toneInput').value);
                 formData.append('dodatkowy_kontekst', document.getElementById('contextInput').value);
 
@@ -634,27 +769,61 @@ async def test_ui():
                         bledyUl.appendChild(li);
                     });
 
-                    const brakiUl = document.getElementById('brakujaceDane');
-                    brakiUl.innerHTML = '';
-                    data.projekt_pisma.brakujace_informacje_do_uzupelnienia.forEach(b => {
-                        const li = document.createElement('li');
-                        li.innerText = b;
-                        brakiUl.appendChild(li);
-                    });
-
-                    // Uzupełnienie pól edycyjnych danymi z analizy
-                    document.getElementById('editData').value = data.projekt_pisma.miejscowosc_i_data;
-                    document.getElementById('editZnak').value = data.projekt_pisma.znak_sprawy;
-                    document.getElementById('editNadawca').value = data.projekt_pisma.nadawca_dane;
-                    document.getElementById('editAdresat').value = data.projekt_pisma.adresat_dane;
-                    document.getElementById('editTytul').value = data.projekt_pisma.tytul_pisma;
-                    document.getElementById('editTresc').value = data.projekt_pisma.tresc_wlasciwa;
-
                     resultArea.style.display = 'block';
                 } catch (err) {
                     alert('Błąd: ' + err.message);
                 } finally {
                     loader.style.display = 'none';
+                }
+            });
+
+            document.getElementById('generateDraftBtn').addEventListener('click', async () => {
+                const loader = document.getElementById('loader');
+                const button = document.getElementById('generateDraftBtn');
+                if (!selectedDocument) {
+                    alert('Najpierw przeanalizuj dokument.');
+                    return;
+                }
+
+                loader.style.display = 'block';
+                button.disabled = true;
+                const formData = new FormData();
+                formData.append('file', selectedDocument);
+                formData.append('tone', document.getElementById('toneInput').value);
+                formData.append('dodatkowy_kontekst', document.getElementById('contextInput').value);
+
+                try {
+                    const response = await fetch('/api/v1/generate-draft', {
+                        method: 'POST',
+                        headers: authorizationHeaders(),
+                        body: formData
+                    });
+                    const data = await response.json();
+                    if (!response.ok) throw new Error(data.detail || 'Błąd serwera');
+
+                    const project = data.projekt_pisma;
+                    const brakiUl = document.getElementById('brakujaceDane');
+                    brakiUl.innerHTML = '';
+                    project.brakujace_informacje_do_uzupelnienia.forEach(b => {
+                        const li = document.createElement('li');
+                        li.innerText = b;
+                        brakiUl.appendChild(li);
+                    });
+
+                    document.getElementById('editData').value = project.miejscowosc_i_data;
+                    document.getElementById('editZnak').value = project.znak_sprawy;
+                    document.getElementById('editNadawca').value = project.nadawca_dane;
+                    document.getElementById('editAdresat').value = project.adresat_dane;
+                    document.getElementById('editTytul').value = project.tytul_pisma;
+                    document.getElementById('editTresc').value = project.tresc_wlasciwa;
+                    draftReservationId = data.reservation_id || null;
+                    document.getElementById('draftArea').style.display = 'block';
+                    button.style.display = 'none';
+                } catch (err) {
+                    alert('Błąd: ' + err.message);
+                } finally {
+                    loader.style.display = 'none';
+                    button.disabled = false;
                 }
             });
 
@@ -679,7 +848,8 @@ async def test_ui():
                             adresat_dane,
                             znak_sprawy,
                             tytul_pisma,
-                            tresc_wlasciwa
+                            tresc_wlasciwa,
+                            reservation_id: draftReservationId
                         })
                     });
 
@@ -698,6 +868,10 @@ async def test_ui():
                     a.click();
                     window.URL.revokeObjectURL(url);
                     document.body.removeChild(a);
+                    if (draftReservationId) {
+                        document.getElementById('downloadDocxBtn').disabled = true;
+                        document.getElementById('downloadDocxBtn').innerText = 'Pobrano dokument DOCX';
+                    }
                 } catch (err) {
                     alert('Błąd eksportu: ' + err.message);
                 } finally {
