@@ -11,8 +11,14 @@ import 'paywall_screen.dart';
 class LetterEditorScreen extends StatefulWidget {
   final ProjektPisma projekt;
   final KleroApiService? apiService;
+  final String? reservationId;
 
-  const LetterEditorScreen({super.key, required this.projekt, this.apiService});
+  const LetterEditorScreen({
+    super.key,
+    required this.projekt,
+    this.apiService,
+    this.reservationId,
+  });
 
   @override
   State<LetterEditorScreen> createState() => _LetterEditorScreenState();
@@ -64,6 +70,7 @@ class _LetterEditorScreenState extends State<LetterEditorScreen> {
           znakSprawy: _znakCtrl.text,
           tytulPisma: _tytulCtrl.text,
           trescWlasciwa: _trescCtrl.text,
+          reservationId: widget.reservationId,
         );
         final safeName = _tytulCtrl.text
             .replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_')
@@ -82,6 +89,7 @@ class _LetterEditorScreenState extends State<LetterEditorScreen> {
           znakSprawy: _znakCtrl.text,
           tytulPisma: _tytulCtrl.text,
           trescWlasciwa: _trescCtrl.text,
+          reservationId: widget.reservationId,
         );
 
         final result = await OpenFilex.open(file.path);
@@ -123,6 +131,11 @@ class _LetterEditorScreenState extends State<LetterEditorScreen> {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(error.message)));
+    } on DocxReservationExpiredException catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(error.toString())),
+      );
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(

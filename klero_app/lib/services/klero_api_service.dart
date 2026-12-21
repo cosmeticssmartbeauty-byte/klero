@@ -24,6 +24,12 @@ class DocxPaymentRequiredException implements Exception {
       'Wymagana płatność 2,00 zł lub aktywny abonament za pobranie pliku DOCX.';
 }
 
+class DocxReservationExpiredException implements Exception {
+  @override
+  String toString() =>
+      'Rezerwacja pobrania DOCX wygasła. Wróć do analizy i wygeneruj projekt ponownie.';
+}
+
 class SubscriptionPortalException implements Exception {
   final String message;
 
@@ -73,6 +79,12 @@ Exception docxFailureForResponse(http.Response response) {
   if (detail == 'DOCX_QUOTA_EXCEEDED' ||
       detail == 'Wykorzystano miesięczny limit.') {
     return QuotaExceededException('Wykorzystano miesięczny limit pobrań DOCX.');
+  }
+  if (detail == 'DOCX_RESERVATION_EXPIRED') {
+    return DocxReservationExpiredException();
+  }
+  if (detail == 'DOCX_RESERVATION_ALREADY_USED') {
+    return Exception('Ta rezerwacja DOCX została już wykorzystana.');
   }
   return Exception('Nie udało się wygenerować pliku DOCX: $detail');
 }
@@ -138,6 +150,51 @@ class KleroApiService {
 
     final errorBody = utf8.decode(response.bodyBytes);
     throw Exception('Błąd analizy (${response.statusCode}): $errorBody');
+  }
+
+  Future<GeneratedDraft> generateDraft({
+    required Uint8List bytes,
+    required String fileName,
+    required String tone,
+    String dodatkowyKontekst = '',
+  }) async {
+    final request = http.MultipartRequest(
+      'POST',
+      Uri.parse('$baseUrl/api/v1/generate-draft'),
+    )
+      ..fields['tone'] = tone
+      ..fields['dodatkowy_kontekst'] = dodatkowyKontekst
+      ..files.add(
+        http.MultipartFile.fromBytes(
+          'file',
+          bytes,
+          filename: fileName,
+          contentType: _resolveMimeType(fileName),
+        ),
+      );
+    request.headers.addAll(_authHeaders());
+
+    final streamedResponse = await request.send();
+    final response = await http.Response.fromStream(streamedResponse);
+
+    if (response.statusCode == 200) {
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      if (decoded is! Map<String, dynamic> ||
+          decoded['projekt_pisma'] is! Map<String, dynamic> ||
+          (decoded['reservation_id'] != null &&
+              decoded['reservation_id'] is! String)) {
+        throw const FormatException('Nieprawidłowa odpowiedź projektu pisma.');
+      }
+      return GeneratedDraft.fromJson(decoded);
+    }
+    if (response.statusCode == 402) {
+      throw docxFailureForResponse(response);
+    }
+
+    final errorBody = utf8.decode(response.bodyBytes);
+    throw Exception(
+      'Błąd generowania projektu (${response.statusCode}): $errorBody',
+    );
   }
 
   Future<PromoStatus> getPromoStatus() async {
@@ -226,6 +283,7 @@ class KleroApiService {
     required String znakSprawy,
     required String tytulPisma,
     required String trescWlasciwa,
+    String? reservationId,
   }) async {
     final exportRequest = ExportDocxRequest(
       miejscowoscIData: miejscowoscIData,
@@ -234,6 +292,7 @@ class KleroApiService {
       znakSprawy: znakSprawy,
       tytulPisma: tytulPisma,
       trescWlasciwa: trescWlasciwa,
+      reservationId: reservationId,
     );
     final response = await http.post(
       Uri.parse('$baseUrl/api/v1/export-docx'),
@@ -242,6 +301,7 @@ class KleroApiService {
     );
     if (response.statusCode == 200) return response.bodyBytes;
     if (response.statusCode == 402) throw docxFailureForResponse(response);
+    if (response.statusCode == 409) throw docxFailureForResponse(response);
     throw Exception(
       'Nie udało się wygenerować pliku DOCX (${response.statusCode})',
     );
@@ -254,6 +314,7 @@ class KleroApiService {
     required String znakSprawy,
     required String tytulPisma,
     required String trescWlasciwa,
+    String? reservationId,
   }) async {
     final uri = Uri.parse('$baseUrl/api/v1/export-docx');
     final exportRequest = ExportDocxRequest(
@@ -263,6 +324,7 @@ class KleroApiService {
       znakSprawy: znakSprawy,
       tytulPisma: tytulPisma,
       trescWlasciwa: trescWlasciwa,
+      reservationId: reservationId,
     );
     final response = await http.post(
       uri,
@@ -284,6 +346,9 @@ class KleroApiService {
     }
 
     if (response.statusCode == 402) {
+      throw docxFailureForResponse(response);
+    }
+    if (response.statusCode == 409) {
       throw docxFailureForResponse(response);
     }
 

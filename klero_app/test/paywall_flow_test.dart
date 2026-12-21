@@ -1,17 +1,21 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:klero_app/models/klero_models.dart';
+import 'package:klero_app/screens/analysis_result_screen.dart';
 import 'package:klero_app/screens/letter_editor_screen.dart';
 import 'package:klero_app/screens/paywall_screen.dart';
 import 'package:klero_app/services/klero_api_service.dart';
 
 class _FakeApi extends KleroApiService {
   final Exception? exportError;
+  final GeneratedDraft? draft;
+  int draftRequests = 0;
 
-  _FakeApi({this.exportError});
+  _FakeApi({this.exportError, this.draft});
 
   @override
   Future<PromoStatus> getPromoStatus() async => PromoStatus(
@@ -30,8 +34,31 @@ class _FakeApi extends KleroApiService {
     required String znakSprawy,
     required String tytulPisma,
     required String trescWlasciwa,
+    String? reservationId,
   }) async {
     throw exportError ?? StateError('Unexpected export');
+  }
+
+  @override
+  Future<GeneratedDraft> generateDraft({
+    required Uint8List bytes,
+    required String fileName,
+    required String tone,
+    String dodatkowyKontekst = '',
+  }) async {
+    draftRequests++;
+    return draft ??
+        GeneratedDraft(
+          projektPisma: ProjektPisma(
+            tytulPisma: 'Pismo',
+            miejscowoscIData: '',
+            nadawcaDane: '',
+            adresatDane: '',
+            znakSprawy: '',
+            trescWlasciwa: 'Treść płatnego projektu',
+            brakujaceInformacje: [],
+          ),
+        );
   }
 }
 
@@ -137,4 +164,67 @@ void main() {
       }
     });
   }
+
+  testWidgets('full draft is fetched only after the user requests it', (
+    tester,
+  ) async {
+    final api = _FakeApi(
+      draft: GeneratedDraft(
+        projektPisma: ProjektPisma(
+          tytulPisma: 'Pismo',
+          miejscowoscIData: '',
+          nadawcaDane: '',
+          adresatDane: '',
+          znakSprawy: '',
+          trescWlasciwa: 'Treść płatnego projektu',
+          brakujaceInformacje: [],
+        ),
+        reservationId: '00000000-0000-0000-0000-000000000002',
+      ),
+    );
+    final analysis = AnalizaKleroResponse.fromJson({
+      'metadane': {
+        'nadawca': 'Urząd',
+        'sygnatura': 'ABC',
+        'data_pisma': 'Nieczytelna',
+        'rodzaj_pisma': 'Wezwanie',
+        'pilnosc': 'ŚREDNIA',
+      },
+      'terminy_i_ryzyka': {
+        'termin_odpowiedzi': '14 dni od doręczenia',
+        'rygor_prawomocnosci_lub_kary': 'Sprawdź pouczenie.',
+      },
+      'tlumaczenie_na_ludzki': {
+        'sedno_sprawy': 'Opis sprawy.',
+        'co_musisz_zrobic_teraz': 'Sprawdź datę doręczenia.',
+      },
+      'audyt_bledow_i_hakow': <String>[],
+      'rekomendowana_strategia': {
+        'wybrany_kierunek': 'Uzupełnij dane',
+        'uzasadnienie_strategii': 'Brakuje informacji.',
+      },
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AnalysisResultScreen(
+          analysis: analysis,
+          apiService: api,
+          selectedTone: 'formalny',
+          documentBytes: Uint8List.fromList([1, 2, 3]),
+          fileName: 'document.pdf',
+        ),
+      ),
+    );
+
+    expect(api.draftRequests, 0);
+    expect(find.text('Treść płatnego projektu'), findsNothing);
+    final generateButton = find.text('Wygeneruj pełny projekt pisma');
+    await tester.ensureVisible(generateButton);
+    await tester.tap(generateButton);
+    await tester.pumpAndSettle();
+
+    expect(api.draftRequests, 1);
+    expect(find.byType(LetterEditorScreen), findsOneWidget);
+  });
 }

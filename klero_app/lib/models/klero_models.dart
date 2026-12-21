@@ -115,7 +115,6 @@ class AnalizaKleroResponse {
   final TlumaczenieNaLudzki tlumaczenieNaLudzki;
   final List<String> audytBledowIHakow;
   final RekomendowanaStrategia rekomendowanaStrategia;
-  final ProjektPisma projektPisma;
 
   AnalizaKleroResponse({
     required this.metadane,
@@ -123,7 +122,6 @@ class AnalizaKleroResponse {
     required this.tlumaczenieNaLudzki,
     required this.audytBledowIHakow,
     required this.rekomendowanaStrategia,
-    required this.projektPisma,
   });
 
   factory AnalizaKleroResponse.fromJson(Map<String, dynamic> json) {
@@ -137,7 +135,20 @@ class AnalizaKleroResponse {
       rekomendowanaStrategia: RekomendowanaStrategia.fromJson(
         json['rekomendowana_strategia'],
       ),
+    );
+  }
+}
+
+class GeneratedDraft {
+  final ProjektPisma projektPisma;
+  final String? reservationId;
+
+  GeneratedDraft({required this.projektPisma, this.reservationId});
+
+  factory GeneratedDraft.fromJson(Map<String, dynamic> json) {
+    return GeneratedDraft(
       projektPisma: ProjektPisma.fromJson(json['projekt_pisma']),
+      reservationId: json['reservation_id'] as String?,
     );
   }
 }
@@ -149,6 +160,7 @@ class ExportDocxRequest {
   final String znakSprawy;
   final String tytulPisma;
   final String trescWlasciwa;
+  final String? reservationId;
 
   ExportDocxRequest({
     required this.miejscowoscIData,
@@ -157,10 +169,11 @@ class ExportDocxRequest {
     required this.znakSprawy,
     required this.tytulPisma,
     required this.trescWlasciwa,
+    this.reservationId,
   });
 
   Map<String, dynamic> toJson() {
-    return {
+    final json = <String, dynamic>{
       'miejscowosc_i_data': miejscowoscIData,
       'nadawca_dane': nadawcaDane,
       'adresat_dane': adresatDane,
@@ -168,6 +181,10 @@ class ExportDocxRequest {
       'tytul_pisma': tytulPisma,
       'tresc_wlasciwa': trescWlasciwa,
     };
+    if (reservationId != null) {
+      json['reservation_id'] = reservationId;
+    }
+    return json;
   }
 }
 

@@ -136,6 +136,9 @@ class _HomeScanScreenState extends State<HomeScanScreen> {
             analysis: result,
             apiService: _apiService,
             selectedTone: _selectedTone,
+            documentBytes: _selectedBytes!,
+            fileName: _selectedName!,
+            dodatkowyKontekst: _contextController.text.trim(),
           ),
         ),
       );
