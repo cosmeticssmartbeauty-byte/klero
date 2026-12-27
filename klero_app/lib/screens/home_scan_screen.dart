@@ -76,7 +76,7 @@ class _HomeScanScreenState extends State<HomeScanScreen> {
       await Supabase.instance.client.auth.signOut(scope: SignOutScope.local);
       if (!mounted) return;
       await Navigator.of(context).pushNamedAndRemoveUntil<void>(
-        authRoute,
+        HomeScanScreen.authRoute,
         (_) => false,
       );
     } on Exception catch (error) {
@@ -120,7 +120,7 @@ class _HomeScanScreenState extends State<HomeScanScreen> {
       );
       if (!mounted) return;
       await Navigator.of(context).pushNamedAndRemoveUntil<void>(
-        authRoute,
+        HomeScanScreen.authRoute,
         (_) => false,
       );
     } on Exception catch (error) {
