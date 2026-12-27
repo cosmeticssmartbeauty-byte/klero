@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:image_picker/image_picker.dart';
 
@@ -13,7 +14,11 @@ import 'privacy_policy_screen.dart';
 import 'terms_screen.dart';
 import '../theme/klero_design_system.dart';
 
+enum _AccountAction { signOut, deleteAccount }
+
 class HomeScanScreen extends StatefulWidget {
+  static const String authRoute = '/auth';
+
   const HomeScanScreen({super.key});
 
   @override
@@ -63,6 +68,68 @@ class _HomeScanScreenState extends State<HomeScanScreen> {
           ),
         ),
       );
+    }
+  }
+
+  Future<void> _signOut() async {
+    try {
+      await Supabase.instance.client.auth.signOut(scope: SignOutScope.local);
+      if (!mounted) return;
+      await Navigator.of(context).pushNamedAndRemoveUntil<void>(
+        authRoute,
+        (_) => false,
+      );
+    } on Exception catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Nie udało się wylogować: $error')),
+      );
+    }
+  }
+
+  Future<void> _confirmAccountDeletion() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Usunąć konto?'),
+        content: const Text(
+          'Konto i powiązany profil zostaną trwale usunięte. Tej operacji '
+          'nie można cofnąć. Usunięcie konta nie anuluje subskrypcji kupionej '
+          'w Google Play, Apple App Store ani przez Stripe. Anuluj subskrypcję '
+          'osobno przed usunięciem konta.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Anuluj'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Usuń konto'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    setState(() => _isLoading = true);
+    try {
+      await _apiService.deleteAccount();
+      await Supabase.instance.client.auth.signOut(
+        scope: SignOutScope.local,
+      );
+      if (!mounted) return;
+      await Navigator.of(context).pushNamedAndRemoveUntil<void>(
+        authRoute,
+        (_) => false,
+      );
+    } on Exception catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Nie udało się usunąć konta: $error')),
+      );
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
     }
   }
 
@@ -209,6 +276,27 @@ class _HomeScanScreenState extends State<HomeScanScreen> {
             onPressed: _openPrivacyPolicy,
             tooltip: 'Polityka prywatności',
             icon: const Icon(Icons.privacy_tip_outlined),
+          ),
+          PopupMenuButton<_AccountAction>(
+            tooltip: 'Konto',
+            onSelected: (action) {
+              switch (action) {
+                case _AccountAction.signOut:
+                  _signOut();
+                case _AccountAction.deleteAccount:
+                  _confirmAccountDeletion();
+              }
+            },
+            itemBuilder: (context) => const [
+              PopupMenuItem(
+                value: _AccountAction.signOut,
+                child: Text('Wyloguj się'),
+              ),
+              PopupMenuItem(
+                value: _AccountAction.deleteAccount,
+                child: Text('Usuń konto'),
+              ),
+            ],
           ),
         ],
       ),

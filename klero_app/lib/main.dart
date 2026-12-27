@@ -77,6 +77,9 @@ class KleroApp extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       theme: KleroTheme.light,
       home: session != null ? const HomeScanScreen() : const AuthScreen(),
+      routes: {
+        HomeScanScreen.authRoute: (_) => const AuthScreen(),
+      },
     );
   }
 }

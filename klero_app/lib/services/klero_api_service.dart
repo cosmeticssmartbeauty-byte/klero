@@ -103,6 +103,19 @@ class KleroApiService {
     return {'Authorization': 'Bearer $token'};
   }
 
+  Future<void> deleteAccount() async {
+    final response = await http.delete(
+      Uri.parse('$baseUrl/api/v1/me/account'),
+      headers: _authHeaders(),
+    );
+    if (response.statusCode != 204) {
+      final errorBody = utf8.decode(response.bodyBytes);
+      throw Exception(
+        'Nie udało się usunąć konta (${response.statusCode}): $errorBody',
+      );
+    }
+  }
+
   MediaType _resolveMimeType(String filePath) {
     final ext = filePath.split('.').last.toLowerCase();
     switch (ext) {

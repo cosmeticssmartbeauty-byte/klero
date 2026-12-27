@@ -47,26 +47,27 @@ class PrivacyPolicyScreen extends StatelessWidget {
       '4. Przetwarzanie dokumentów przez Sztuczną Inteligencję (Google Gemini API) i Zaufani Odbiorcy',
       [
         'Aby zapewnić działanie Aplikacji, korzystamy wyłącznie ze sprawdzonych dostawców infrastruktury chmurowej:',
-        '1. Google Cloud / Google Gemini API (analiza dokumentów): Przesyłane obrazy i pliki PDF przekazywane są szyfrowanym połączeniem (TLS) do komercyjnego interfejsu API dostarczanego przez Google Ireland Limited / Google LLC w celu jednorazowej analizy i wygenerowania odpowiedzi. Przesyłane dokumenty oraz wygenerowane pisma NIE są wykorzystywane przez Google ani przez Administratora do trenowania publicznych modeli sztucznej inteligencji. Dodatkowo silnik Klero stosuje automatyczne maskowanie wrażliwych ciągów znaków (takich jak numery PESEL, NIP i numery rachunków bankowych) w warstwie wyjściowej.',
-        '2. Supabase Inc. (baza danych i uwierzytelnianie): Przechowywanie danych logowania, salda kredytów oraz statusu subskrypcji na zabezpieczonych serwerach chmurowych (region Europejski / EOG).',
-        '3. RevenueCat Inc., Apple Inc., Google LLC oraz Stripe Payments Europe Ltd.: Obsługa płatności w aplikacji oraz subskrypcji. Administrator nie przechowuje pełnych numerów Twoich kart płatniczych.',
+        '1. Render Services, Inc. (backend API): Aplikacja przesyła pliki i dodatkowy kontekst przez szyfrowane połączenie do API hostowanego w regionie Frankfurt (EOG). Backend przekazuje dokument do Google Gemini API w celu analizy.',
+        '2. Google Cloud / Google Gemini API (analiza dokumentów): Google przetwarza dokumenty i kontekst przesłane przez backend w celu wygenerowania analizy i projektu odpowiedzi. Zasady wykorzystania i okresy przechowywania danych zależą od usługi i ustawień projektu Google używanego przez Administratora.',
+        '3. Supabase Inc. (baza danych i uwierzytelnianie): Przechowywanie danych logowania, profilu użytkownika, salda kredytów oraz statusu subskrypcji na zabezpieczonych serwerach chmurowych w regionie Europejskiego Obszaru Gospodarczego.',
+        '4. RevenueCat Inc., Apple Inc., Google LLC oraz Stripe Payments Europe Ltd.: Obsługa płatności w aplikacji i subskrypcji. Administrator nie przechowuje pełnych numerów kart płatniczych.',
       ],
     ),
     _PrivacySection(
       '5. Transfer danych poza Europejski Obszar Gospodarczy (EOG)',
       [
-        'W związku z korzystaniem z globalnej infrastruktury chmurowej (Google, Stripe, RevenueCat), dane mogą być przetwarzane na serwerach zlokalizowanych w Stanach Zjednoczonych. Transfer ten odbywa się wyłącznie na podstawie zatwierdzonych przez Komisję Europejską mechanizmów bezpieczeństwa, w szczególności EU-U.S. Data Privacy Framework (DPF) oraz Standardowych Klauzul Umownych (SCC).',
+        'Backend Klero jest hostowany w regionie Frankfurt (EOG). W związku z korzystaniem z globalnych usług Google, RevenueCat i Stripe niektóre dane mogą być przetwarzane poza EOG. Szczegóły transferu zależą od usługi i konfiguracji dostawcy; Administrator stosuje odpowiednie mechanizmy wymagane przez przepisy o ochronie danych.',
       ],
     ),
     _PrivacySection('6. Okres przechowywania danych (Retencja)', [
-      '• Pliki źródłowe (zdjęcia i PDF dokumentów): Przetwarzane są wyłącznie w pamięci operacyjnej podczas generowania analizy i usuwane automatycznie niezwłocznie po zakończeniu przetwarzania (nie dłużej niż w ciągu 24 godzin w przypadku bufora technicznego).',
-      '• Dane Konta: Przechowywane są przez okres posiadania aktywnego Konta w Aplikacji, a po jego usunięciu – niezwłocznie kasowane, z wyjątkiem danych niezbędnych do celów księgowych i podatkowych (faktury, potwierdzenia transakcji), które przechowujemy przez okres 5 lat licząc od końca roku kalendarzowego, w którym powstał obowiązek podatkowy.',
+      '• Pliki i kontekst: Backend Klero przetwarza je w ramach żądania analizy i nie zapisuje w profilu ani bibliotece dokumentów użytkownika. Dokumenty są przekazywane do Google Gemini API; sposób i czas przetwarzania przez dostawców określają ich warunki oraz ustawienia usługi Administratora.',
+      '• Dane Konta: Przechowywane są podczas aktywności Konta. Po usunięciu Konta usuwane są dane uwierzytelniające i profil użytkownika. Zdarzenia analityczne mogą pozostać w postaci pozbawionej identyfikatora użytkownika. Dokumenty księgowe i podatkowe mogą być zachowane przez okres wymagany przepisami prawa.',
     ]),
     _PrivacySection('7. Twoje prawa wynikające z RODO', [
       'Przysługuje Ci prawo do:',
       '1. dostępu do swoich danych oraz otrzymania ich kopii;',
       '2. sprostowania (poprawiania) nieprawidłowych danych;',
-      '3. usunięcia danych („prawo do bycia zapomnianym”) – żądanie usunięcia Konta możesz wysłać na adres cosmeticssmartbeauty@gmail.com;',
+      '3. usunięcia danych („prawo do bycia zapomnianym”) – Konto możesz usunąć w aplikacji w menu „Konto” → „Usuń konto”. Jeśli nie masz dostępu do Konta, wyślij żądanie na adres cosmeticssmartbeauty@gmail.com;',
       '4. ograniczenia przetwarzania oraz przenoszenia danych;',
       '5. wniesienia skargi do organu nadzorczego – Prezesa Urzędu Ochrony Danych Osobowych (PUODO), ul. Stawki 2, 00-193 Warszawa.',
     ]),
@@ -97,7 +98,7 @@ class PrivacyPolicyScreen extends StatelessWidget {
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  'Ostatnia aktualizacja: 12.12.2026 r.',
+                  'Ostatnia aktualizacja: 27.12.2026 r.',
                   style: theme.textTheme.bodyLarge,
                 ),
                 for (final section in _sections) ...[

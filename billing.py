@@ -188,6 +188,23 @@ async def get_user_quota(authorization: str | None = Header(default=None)):
     return result.data
 
 
+@billing_router.delete("/me/account", status_code=204)
+async def delete_current_user(authorization: str | None = Header(default=None)):
+    user = await get_current_user(authorization)
+    try:
+        get_supabase_client().auth.admin.delete_user(str(user.id))
+    except AuthApiError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Nie udało się usunąć konta. Spróbuj ponownie później.",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Usługa usuwania konta jest chwilowo niedostępna.",
+        ) from exc
+
+
 @billing_router.patch("/me/account-type")
 async def update_account_type(
     payload: AccountTypeUpdate,

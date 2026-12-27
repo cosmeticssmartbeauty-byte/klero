@@ -25,7 +25,7 @@
   <body>
     <main>
       <h1>Polityka prywatności i ochrona danych osobowych (RODO) aplikacji Klero</h1>
-      <p class="updated">Ostatnia aktualizacja: 12.12.2026 r.</p>
+      <p class="updated">Ostatnia aktualizacja: 27.12.2026 r.</p>
 
       <h2>1. Administrator danych osobowych</h2>
       <p>Administratorem Twoich danych osobowych jest Smart Beauty Cosmetics Sp. z o. o. z siedzibą przy ul. Jerzego Kukuczki 4, 41-219 Sosnowiec, KRS 0001117041, NIP: 6443584316, REGON: 529193127 (dalej: „Administrator”).</p>
@@ -56,18 +56,19 @@
       <h2>4. Przetwarzanie dokumentów przez AI i zaufani odbiorcy</h2>
       <p>Aby zapewnić działanie aplikacji, korzystamy z następujących dostawców infrastruktury i usług:</p>
       <ol>
-        <li><strong>Google Cloud / Google Gemini API (analiza dokumentów):</strong> przesyłane obrazy i pliki PDF przekazywane są szyfrowanym połączeniem (TLS) do komercyjnego interfejsu API dostarczanego przez Google Ireland Limited / Google LLC w celu jednorazowej analizy i wygenerowania odpowiedzi. Przesyłane dokumenty oraz wygenerowane pisma nie są wykorzystywane przez Google ani przez Administratora do trenowania publicznych modeli sztucznej inteligencji. Silnik Klero stosuje automatyczne maskowanie wrażliwych ciągów znaków (takich jak numery PESEL, NIP i numery rachunków bankowych) w warstwie wyjściowej.</li>
-        <li><strong>Supabase Inc. (baza danych i uwierzytelnianie):</strong> przechowywanie danych logowania, salda kredytów oraz statusu subskrypcji na zabezpieczonych serwerach chmurowych (region europejski / EOG).</li>
-        <li><strong>RevenueCat Inc., Apple Inc., Google LLC oraz Stripe Payments Europe Ltd.:</strong> obsługa płatności w aplikacji oraz subskrypcji. Administrator nie przechowuje pełnych numerów Twoich kart płatniczych.</li>
+        <li><strong>Render Services, Inc. (backend API):</strong> aplikacja przesyła plik i dodatkowy kontekst przez szyfrowane połączenie do API hostowanego w regionie Frankfurt (EOG). Backend przekazuje dokument do Google Gemini API w celu analizy.</li>
+        <li><strong>Google Cloud / Google Gemini API (analiza dokumentów):</strong> Google przetwarza dokumenty i kontekst przesłane przez backend w celu wygenerowania analizy i projektu odpowiedzi. Zasady wykorzystania i okresy przechowywania danych zależą od usługi oraz ustawień projektu Google używanego przez Administratora.</li>
+        <li><strong>Supabase Inc. (baza danych i uwierzytelnianie):</strong> przechowywanie danych logowania, profilu użytkownika, salda kredytów oraz statusu subskrypcji na zabezpieczonych serwerach chmurowych w Europejskim Obszarze Gospodarczym.</li>
+        <li><strong>RevenueCat Inc., Apple Inc., Google LLC oraz Stripe Payments Europe Ltd.:</strong> obsługa płatności w aplikacji i subskrypcji. Administrator nie przechowuje pełnych numerów kart płatniczych.</li>
       </ol>
 
       <h2>5. Transfer danych poza Europejski Obszar Gospodarczy (EOG)</h2>
-      <p>W związku z korzystaniem z globalnej infrastruktury chmurowej (Google, Stripe, RevenueCat), dane mogą być przetwarzane na serwerach zlokalizowanych w Stanach Zjednoczonych. Transfer ten odbywa się na podstawie zatwierdzonych przez Komisję Europejską mechanizmów bezpieczeństwa, w szczególności EU-U.S. Data Privacy Framework (DPF) oraz standardowych klauzul umownych (SCC).</p>
+      <p>Backend Klero jest hostowany w regionie Frankfurt (EOG). W związku z korzystaniem z globalnych usług Google, RevenueCat i Stripe niektóre dane mogą być przetwarzane poza EOG. Szczegóły transferu zależą od usługi i konfiguracji dostawcy; Administrator stosuje odpowiednie mechanizmy wymagane przez przepisy o ochronie danych.</p>
 
       <h2>6. Okres przechowywania danych (retencja)</h2>
       <ul>
-        <li><strong>Pliki źródłowe (zdjęcia i PDF dokumentów):</strong> przetwarzane są wyłącznie w pamięci operacyjnej podczas generowania analizy i usuwane automatycznie niezwłocznie po zakończeniu przetwarzania (nie dłużej niż w ciągu 24 godzin w przypadku bufora technicznego).</li>
-        <li><strong>Dane konta:</strong> przechowywane są przez okres posiadania aktywnego konta w aplikacji, a po jego usunięciu – niezwłocznie kasowane, z wyjątkiem danych niezbędnych do celów księgowych i podatkowych (faktury, potwierdzenia transakcji), które przechowujemy przez okres 5 lat licząc od końca roku kalendarzowego, w którym powstał obowiązek podatkowy.</li>
+        <li><strong>Pliki i kontekst:</strong> backend Klero przetwarza je w ramach żądania analizy i nie zapisuje w profilu ani bibliotece dokumentów użytkownika. Dokumenty są przekazywane do Google Gemini API; sposób i czas przetwarzania przez dostawców określają ich warunki oraz ustawienia usługi Administratora.</li>
+        <li><strong>Dane konta:</strong> przechowywane są podczas aktywności konta. Po usunięciu konta usuwane są dane uwierzytelniające i profil użytkownika. Zdarzenia analityczne mogą pozostać w postaci pozbawionej identyfikatora użytkownika. Dokumenty księgowe i podatkowe mogą być zachowane przez okres wymagany przepisami prawa.</li>
       </ul>
 
       <h2>7. Twoje prawa wynikające z RODO</h2>
@@ -79,7 +80,7 @@
         <li>ograniczenia przetwarzania oraz przenoszenia danych;</li>
         <li>wniesienia skargi do organu nadzorczego – Prezesa Urzędu Ochrony Danych Osobowych (PUODO), ul. Stawki 2, 00-193 Warszawa.</li>
       </ol>
-      <p>Żądanie usunięcia konta możesz złożyć zgodnie z <a href="https://app.smartbeautymedia.com/delete-account.html">instrukcją usunięcia konta Klero</a>.</p>
+      <p>Konto możesz usunąć w aplikacji w menu „Konto” → „Usuń konto”. Jeśli nie masz dostępu do konta, skorzystaj z <a href="https://app.smartbeautymedia.com/delete-account.html">instrukcji usunięcia konta Klero</a>.</p>
 
       <h2>8. Bezpieczeństwo danych</h2>
       <p>Stosujemy szyfrowanie komunikacji protokołem HTTPS/TLS, izolację dostępu do bazy danych na poziomie wierszy (Row Level Security), autoryzację tokenami JWT oraz mechanizmy maskowania danych wrażliwych.</p>
